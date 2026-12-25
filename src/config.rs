@@ -93,7 +93,7 @@ opts! {
         panel_style = 0, 5; apps_style = 0, 5; apps_view = 0, 7; apps_fx = 0, 4; apps_tab = 1, 5;
         bar_pos = 0, 2; dock_pos = 0, 3; hide_when = 0, 3; dot_style = 0, 6; icon_look = 0, 4; bar_pill = 0, 3; font = 0, 5;
         lang = 0, 3; palette = 0, 12; bar_user = 0, 3; bar_wheel = 0, 3; bar_dbl = 0, 4;
-        hot_a = 0, 9; hot_b = 0, 9; hot_c = 0, 9; hot_d = 0, 9;
+        hot_a = 0, 9; hot_b = 0, 9; hot_c = 0, 9; hot_d = 0, 9; media_src = 2, 3;
     }
 }
 
@@ -592,6 +592,8 @@ mod tests {
         c.set_secs(false);
         c.set_clock_lunar(false);
         assert_eq!(c.clock, t!("clock.1"));
+        assert_eq!(Config::parse("").media_src, 2);
+        assert_eq!(Config::parse("media_src=1").media_src, 1);
     }
     #[test]
     fn plugin_order() {

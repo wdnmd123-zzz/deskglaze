@@ -1218,6 +1218,8 @@ impl App {
             r.btns(vec![(t!("set.admin.drop"), fg, Act::Launch(me, "--admin-remove".into()))]);
         }
         r.switch(t!("set.autostart"), "", sys::autostart(), Act::Toggle("autostart"));
+        r.pick(t!("set.media.src"), "media_src", &[t!("set.media.all"), t!("set.media.nobrowser"), t!("set.media.netease")]);
+        r.note(t!("set.media.note"));
         r.head(t!("set.config"));
         let (fg, red) = (r.g.fg(), rgba(0xFF3B30, 1.0));
         let ini = dir().join("config.ini").to_string_lossy().to_string();

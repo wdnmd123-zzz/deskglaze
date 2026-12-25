@@ -1,0 +1,31 @@
+# 推送到 dev 分支或手动触发时：在 x64 机器上测试、构建并上传测试包 Artifact
+name: dev-build
+on:
+  push:
+    branches: [dev]
+    paths: ["src/**", "lang/**", "Cargo.*", "build.rs", ".cargo/**", ".github/**"]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@v4
+      - run: .github/test.ps1
+      - run: cargo build --release --locked
+      - name: 打包
+        run: |
+          $d = "DeskGlaze"
+          New-Item -ItemType Directory $d | Out-Null
+          Copy-Item target/release/deskglaze.exe, LICENSE, dist/*.cmd $d
+          Compress-Archive $d "DeskGlaze-dev-x64.zip"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: DeskGlaze-dev-x64
+          path: DeskGlaze-dev-x64.zip
+          if-no-files-found: error

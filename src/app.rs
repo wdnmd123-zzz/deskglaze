@@ -575,7 +575,7 @@ impl App {
     pub fn plug_sync(&mut self) {
         if self.away() { return self.home(|a| a.plug_sync()); }
         let (on, lyrics, online) = self.plugins.media_needs();
-        media::want(on, lyrics, online, self.ctl);
+        media::want(on, lyrics, online, self.cfg.media_src, self.ctl);
         self.plug_tick();
         self.island_sync();
         self.anim();

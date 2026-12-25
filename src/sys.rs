@@ -408,7 +408,8 @@ pub fn set_radio(wifi: bool, on: bool) {
 pub struct Media { pub title: String, pub artist: String, pub playing: bool }
 
 fn session() -> Option<GlobalSystemMediaTransportControlsSession> {
-    GlobalSystemMediaTransportControlsSessionManager::RequestAsync().ok()?.join().ok()?.GetCurrentSession().ok()
+    let m = GlobalSystemMediaTransportControlsSessionManager::RequestAsync().ok()?.join().ok()?;
+    crate::media::pick_session(&m)
 }
 pub fn media() -> Option<Media> {
     let s = session()?;
