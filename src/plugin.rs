@@ -266,12 +266,26 @@ pub struct Plugin {
     pub err: String,
     /// 看哪块网卡的网速，空是正在上网的那块；没用到 {down} {up} 的插件是 None
     pub nic: Option<String>,
+    /// 顶栏插件专属样式（0 / false / None 表示跟随顶栏默认）
+    pub font: f32,
+    pub bold: bool,
+    pub max_w: f32,
+    pub bg: Option<u32>,
+    pub bg_alpha: f32,
+    /// 顶栏区域覆盖：Some(0)=左 Some(1)=中 Some(2)=右，None=跟随「插件」模块
+    pub zone: Option<u8>,
+    /// 背景样式：0 无背景，1 液态玻璃，2 柔和磨砂，3 纯色胶囊
+    pub bg_style: u8,
+    /// 胶囊上下内边距（px，0 = 默认 6）
+    pub pad_y: f32,
+    /// 左键点击快捷动作（如 :playpause / :next / :prev；空则打开菜单）
+    pub click: String,
 }
 
 impl Plugin {
     fn parse(id: &str, dir: PathBuf, src: String, sets: &[(String, String, String)]) -> Plugin { Self::parse_in(crate::lang::code(), id, dir, src, sets) }
     fn parse_in(code: &str, id: &str, dir: PathBuf, src: String, sets: &[(String, String, String)]) -> Plugin {
-        let mut p = Plugin { id: id.into(), name: id.into(), timeout: 10, memory: 128, width: 320.0, feats: vec!["volume".into(), "power".into(), "hist".into()], dir, ..Default::default() };
+        let mut p = Plugin { id: id.into(), name: id.into(), timeout: 10, memory: 128, width: 320.0, feats: vec!["volume".into(), "power".into(), "hist".into()], bg_style: 1, dir, ..Default::default() };
         let lines = || src.trim_start_matches('\u{feff}').lines().filter(|l| !l.starts_with('#')).filter_map(|l| l.split_once('=')).map(|(k, v)| (k.trim(), v.trim()));
         // name.en= 这样的行是某种语言的写法，有当前语言的就用它，其他语言的略过
         let mine = |k: &str| lines().any(|l| l.0.strip_suffix(code).and_then(|x| x.strip_suffix('.')) == Some(k));
@@ -297,6 +311,17 @@ impl Plugin {
                 "sub" => p.sub_t = v.into(),
                 "value" => p.value = v.into(),
                 "color" => p.color = hex(v),
+                "color_custom" => if let Some(c) = hex(v) { p.color = Some(c); }
+                "font" => p.font = v.parse::<f32>().ok().filter(|x| x.is_finite() && *x > 0.0).map(|x| x.clamp(10.0, 28.0)).unwrap_or(0.0),
+                "bold" => p.bold = v == "1",
+                "max_w" => p.max_w = v.parse::<f32>().ok().filter(|x| x.is_finite() && *x > 0.0).map(|x| x.clamp(120.0, 1200.0)).unwrap_or(0.0),
+                "bg" => p.bg = hex(v),
+                "bg_custom" => if let Some(c) = hex(v) { p.bg = Some(c); }
+                "bg_alpha" => p.bg_alpha = v.parse::<f32>().ok().filter(|x| x.is_finite()).map(|x| (if x > 1.0 { x / 100.0 } else { x }).clamp(0.0, 1.0)).unwrap_or(0.0),
+                "zone" => p.zone = match v { "left" => Some(0), "center" => Some(1), "right" => Some(2), _ => None },
+                "bg_style" => p.bg_style = match v { "none" | "0" => 0, "glass" | "1" => 1, "frost" | "2" => 2, "solid" | "3" => 3, _ => 1 },
+                "pad_y" => p.pad_y = v.parse::<f32>().ok().filter(|x| x.is_finite() && *x > 0.0).map(|x| x.clamp(2.0, 16.0)).unwrap_or(0.0),
+                "click" => p.click = v.into(),
                 _ if k.starts_with("flash_") => { let f = &k[6..]; p.feats.retain(|x| x != f); if v == "1" { p.feats.push(f.into()); } }
                 _ if k.starts_with("opt_") => p.opts.push((k[4..].into(), v.into())),
                 "anim" => p.anim = v == "bars" || v == "1",
@@ -331,6 +356,18 @@ impl Plugin {
     /// 有没有可以调整的设置
     pub fn has_prefs(&self) -> bool { !self.fields.is_empty() || self.nic.is_some() || self.isle_on }
     pub fn visible(&self) -> bool { self.on && (!self.bar.text.is_empty() || self.bar.icon != 0) }
+    pub fn has_bg(&self) -> bool { self.bg_alpha > 0.0 && self.bg_style != 0 }
+    /// 顶栏该插件的实际盒高（含大字号与上下内边距）
+    pub fn bar_box_h(&self, bar_font: f32, bar_h: f32) -> f32 {
+        let pf = if self.font > 0.0 { self.font } else { bar_font };
+        let line = (pf * 1.25).ceil();
+        if self.has_bg() {
+            let py = if self.pad_y > 0.0 { self.pad_y } else { 6.0 };
+            (line + 2.0 * py).max(bar_h - 6.0)
+        } else {
+            (line + 4.0).max(bar_h)
+        }
+    }
     /// 会上灵动岛的插件（不管现在有没有内容）；官方的灵动岛是岛本身，不算
     pub fn joins(&self) -> bool { self.id != ISLE && (self.place == Place::Island || self.isle_on) }
     /// 现在在岛上的话，有多要紧。没写 island 的老写法只当小圆点，不占住胶囊
@@ -378,7 +415,7 @@ impl Plugin {
         end > now
     }
     /// 有地方显示才运行：顶栏有「插件」模块，或者能上灵动岛
-    fn wanted(&self, bar: bool, isle: bool) -> bool { bar || self.place != Place::Bar || isle && self.joins() && self.isle_ok }
+    fn wanted(&self, bar: bool, isle: bool) -> bool { bar || self.zone.is_some() || self.place != Place::Bar || isle && self.joins() && self.isle_ok }
     /// 离 wake 还有多少毫秒
     fn due(&self, now: u64) -> Option<u64> {
         let gap = self.woke.map_or(0, |t| WAKE_GAP.saturating_sub(t.elapsed()).as_millis() as u64);
@@ -1139,5 +1176,51 @@ mod tests {
         assert_eq!((e.name.as_str(), e.desc.as_str(), e.base.len(), e.base[0].text.as_str()), ("Speed", "说明", 1, "One"));
         assert_eq!((e.fields.len(), e.fields[0].name.as_str(), e.fields[1].name.as_str()), (2, "Show", "间隔"));
         assert_eq!((z.text.as_str(), e.text.as_str(), f.text.as_str(), f.name.as_str()), ("{up}", "{up}", "x", "网速"));
+    }
+
+    #[test]
+    fn bar_style() {
+        let s = "name=歌词\ncolor={@color}\ncolor_custom={@hex}\nfont={@font}\nbold={@bold}\nmax_w={@max_w}\nbg={@bg}\nbg_custom={@bg_hex}\nbg_alpha={@bg_alpha}\nbg_style={@bg_style}\npad_y={@pad_y}\nclick={@click}\nzone={@zone}\nset=color | 颜色 | color\nset=hex | 自定义 | text\nset=font | 字号 | slider 10 24 1 14 px\nset=bold | 加粗 | switch 0\nset=max_w | 宽度 | slider 160 800 20 420 px\nset=bg | 底色 | color\nset=bg_hex | 自定义底色 | text\nset=bg_alpha | 透明度 | slider 0 100 5 0 %\nset=bg_style | 样式 | choice 液态玻璃:glass; 柔和磨砂:frost; 纯色:solid; 无:none\nset=pad_y | 边距 | slider 2 14 1 6 px\nset=click | 点击 | choice 播放 / 暂停::playpause; 菜单:\nset=zone | 位置 | choice 居中:center; 左侧:left; 右侧:right; 自动:auto\n";
+        let p = Plugin::parse_in("zh", "lyrics", PathBuf::new(), s.into(), &[
+            ("lyrics".into(), "color".into(), "#112233".into()),
+            ("lyrics".into(), "hex".into(), "".into()),
+            ("lyrics".into(), "font".into(), "18".into()),
+            ("lyrics".into(), "bold".into(), "1".into()),
+            ("lyrics".into(), "max_w".into(), "520".into()),
+            ("lyrics".into(), "bg".into(), "#000000".into()),
+            ("lyrics".into(), "bg_hex".into(), "#445566".into()),
+            ("lyrics".into(), "bg_alpha".into(), "60".into()),
+            ("lyrics".into(), "bg_style".into(), "frost".into()),
+            ("lyrics".into(), "pad_y".into(), "6".into()),
+            ("lyrics".into(), "click".into(), ":playpause".into()),
+            ("lyrics".into(), "zone".into(), "center".into()),
+        ]);
+        assert_eq!((p.color, p.font, p.bold, p.max_w), (Some(0x112233), 18.0, true, 520.0));
+        assert_eq!((p.bg, p.zone, p.bg_style, p.pad_y, p.click.as_str()), (Some(0x445566), Some(1), 2, 6.0, ":playpause"));
+        assert!(p.has_bg());
+        assert!((p.bg_alpha - 0.6).abs() < 0.001);
+        let p2 = Plugin::parse_in("zh", "lyrics", PathBuf::new(), s.into(), &[
+            ("lyrics".into(), "color".into(), "#112233".into()),
+            ("lyrics".into(), "hex".into(), "#ABCDEF".into()),
+            ("lyrics".into(), "font".into(), "19".into()),
+            ("lyrics".into(), "bg_alpha".into(), "25".into()),
+            ("lyrics".into(), "pad_y".into(), "6".into()),
+            ("lyrics".into(), "zone".into(), "auto".into()),
+        ]);
+        assert_eq!((p2.color, p2.zone, p2.bg_style), (Some(0xABCDEF), None, 1));
+        assert_eq!(p2.bar_box_h(13.0, 30.0), 36.0);
+        let p3 = Plugin::parse_in("zh", "lyrics", PathBuf::new(), s.into(), &[
+            ("lyrics".into(), "bg_style".into(), "none".into()),
+            ("lyrics".into(), "bg_alpha".into(), "40".into()),
+            ("lyrics".into(), "zone".into(), "left".into()),
+        ]);
+        assert!(!p3.has_bg());
+        assert_eq!(p3.zone, Some(0));
+        let p4 = Plugin::parse_in("zh", "lyrics", PathBuf::new(), s.into(), &[
+            ("lyrics".into(), "bg_style".into(), "solid".into()),
+            ("lyrics".into(), "bg_alpha".into(), "40".into()),
+            ("lyrics".into(), "zone".into(), "right".into()),
+        ]);
+        assert_eq!((p4.bg_style, p4.zone), (3, Some(2)));
     }
 }

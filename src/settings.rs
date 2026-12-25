@@ -318,10 +318,16 @@ impl Rows<'_> {
     }
     /// 颜色圆点；None 是「自动」
     fn dots(&mut self, t: &str, cs: &[Option<u32>], cur: Option<u32>, a: impl Fn(Option<u32>) -> Act) {
+        self.dots_more(t, cs, cur, None, a);
+    }
+    /// 颜色圆点，右侧可选附带一个调色盘按钮
+    fn dots_more(&mut self, t: &str, cs: &[Option<u32>], cur: Option<u32>, more: Option<Act>, a: impl Fn(Option<u32>) -> Act) {
         self.row();
         let g = self.g;
         self.label(t);
-        let mut x = self.e() - cs.len() as f32 * 30.0;
+        let extra = if more.is_some() { 34.0 } else { 0.0 };
+        let mut x = self.e() - cs.len() as f32 * 30.0 - extra;
+        let hit_preset = cs.iter().any(|c| *c == cur);
         for c in cs {
             let q = R::new(x + 4.0, self.y + 6.0, 26.0, 26.0);
             g.circle(q.x + 13.0, q.y + 13.0, 9.0, c.map(|c| rgba(c, 1.0)).unwrap_or(g.track()));
@@ -329,6 +335,22 @@ impl Rows<'_> {
             if *c == cur { g.stroke(q.inset(1.0), 12.0, if let Some(c) = c { rgba(*c, 1.0) } else { g.fg2() }, 1.8); }
             self.hit(q, a(*c));
             x += 30.0;
+        }
+        if let Some(act) = more {
+            let q = R::new(x + 6.0, self.y + 6.0, 26.0, 26.0);
+            let custom = cur.filter(|_| !hit_preset);
+            if self.over(q) { g.fill(q, 13.0, g.hover()); }
+            match custom {
+                Some(c) => {
+                    g.circle(q.x + 13.0, q.y + 13.0, 9.0, rgba(c, 1.0));
+                    g.stroke(q.inset(1.0), 12.0, rgba(c, 1.0), 1.8);
+                }
+                None => {
+                    g.fill(q, 13.0, g.track());
+                    g.glyph(0xE790, q, 13.0, g.fg());
+                }
+            }
+            self.hit(q, act);
         }
         self.y += 38.0;
     }
@@ -1389,7 +1411,9 @@ impl App {
                 Ctl::Choice(c) => r.seg(&f.name, r.l(), &c.iter().map(|c| c.0.as_str()).collect::<Vec<_>>(), c.iter().position(|c| c.1 == v), |i| Act::PlugSet(k.clone(), c[i].1.clone())),
                 Ctl::Color => {
                     let cs: Vec<_> = std::iter::once(None).chain(ACCENTS.map(Some)).collect();
-                    r.dots(&f.name, &cs, u32::from_str_radix(v.trim_start_matches('#'), 16).ok(), |c| Act::PlugSet(k.clone(), c.map(|c| format!("#{c:06X}")).unwrap_or_default()));
+                    let cur = u32::from_str_radix(v.trim_start_matches('#'), 16).ok();
+                    let init = cur.unwrap_or(self.cfg.accent);
+                    r.dots_more(&f.name, &cs, cur, Some(Act::PlugColor(k.clone(), init)), |c| Act::PlugSet(k.clone(), c.map(|c| format!("#{c:06X}")).unwrap_or_default()));
                 }
                 Ctl::Text => r.field(&f.name, v, p.focus.as_ref() == Some(&k), Act::PlugFocus(k)),
             }
@@ -1789,6 +1813,16 @@ impl App {
                 return self.draw_pop();
             }
             Act::PlugSet(k, v) => self.cfg.put(&page, &k, v),
+            Act::PlugColor(k, cur) => {
+                if page.is_empty() { return; }
+                let ui = self.ctl.0 as isize;
+                std::thread::spawn(move || {
+                    let Some(rgb) = crate::helper::pick_color(cur) else { return };
+                    PICKED.lock().unwrap().push((format!("#color|{page}|{k}"), format!("#{rgb:06X}")));
+                    unsafe { let _ = PostMessageW(Some(HWND(ui as _)), WM_NOTE, WPARAM(NOTE_PICKED), LPARAM(0)); }
+                });
+                return;
+            }
             Act::PlugReset => self.cfg.sets.retain(|s| s.0 != page),
             Act::Reload => return self.reload(),
             Act::PlugReload => { self.plug_reload(true); return self.draw_pop(); }

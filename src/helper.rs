@@ -95,6 +95,24 @@ pub fn pick_file() {
         print!("{}", String::from_utf16_lossy(&b[..n]));
     }
 }
+/// 弹出系统调色盘选择颜色；输入/返回均为 0xRRGGBB
+pub fn pick_color(init_rgb: u32) -> Option<u32> {
+    use windows::Win32::Foundation::COLORREF;
+    use windows::Win32::UI::Controls::Dialogs::*;
+    static CUST: Mutex<[u32; 16]> = Mutex::new([0x00FFFFFF; 16]);
+    let swap = |c: u32| ((c & 0xFF) << 16) | (c & 0xFF00) | ((c >> 16) & 0xFF);
+    let mut cust = { *CUST.lock().unwrap() }.map(COLORREF);
+    let mut cc = CHOOSECOLORW {
+        lStructSize: size_of::<CHOOSECOLORW>() as u32,
+        rgbResult: COLORREF(swap(init_rgb & 0xFFFFFF)),
+        lpCustColors: cust.as_mut_ptr(),
+        Flags: CC_RGBINIT | CC_FULLOPEN | CC_ANYCOLOR,
+        ..Default::default()
+    };
+    let ok = unsafe { ChooseColorW(&mut cc) }.as_bool();
+    *CUST.lock().unwrap() = cust.map(|c| c.0);
+    ok.then(|| swap(cc.rgbResult.0) & 0xFFFFFF)
+}
 /// 选择要放进分组的文件或文件夹，可以多选；每行输出一个
 pub fn pick_many(dir: bool) {
     use windows::core::HSTRING;

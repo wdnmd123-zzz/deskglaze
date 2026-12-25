@@ -195,6 +195,21 @@ fn arrange(w: [&[f32]; 3], x0: f32, x1: f32, isle: bool) -> [(f32, usize, usize)
 }
 
 impl App {
+    fn plug_piece(&self, i: usize) -> Option<Piece> {
+        let p = &self.plugins.list[i];
+        if !p.visible() { return None; }
+        let (g, c) = (&self.g, &self.cfg);
+        let f = if p.font > 0.0 { p.font } else { c.bar_font };
+        let ic = if p.bar.icon != 0 { (f + 2.0).max(c.bar_icon) + 5.0 } else { 0.0 };
+        let max_w = if p.max_w > 0.0 { p.max_w } else { 320.0 };
+        // 宽度取整到 8，数字跳动时相邻内容不跟着抖
+        let tw = if p.bar.text.is_empty() { 0.0 } else {
+            (g.width(&p.bar.text, f, p.bold).max(if p.wide.is_empty() { 0.0 } else { g.width(&p.wide, f, p.bold) }) / 8.0).ceil() * 8.0
+        };
+        let pad = if p.has_bg() { 28.0 } else { 14.0 };
+        Some(Piece { w: tw.min(max_w) + ic + pad + if p.anim && !self.away() { 24.0 } else { 0.0 }, hit: Hit::Plug(i), d: D::Plug(i) })
+    }
+
     fn pieces(&self, m: &str, tray: &[tray::Icon]) -> Vec<Piece> {
         let (g, st, c) = (&self.g, &self.st, &self.cfg);
         let f = c.bar_font;
@@ -213,12 +228,7 @@ impl App {
                 if v.is_empty() { return vec![text(t!("bar.edit").into(), false, 260.0, Hit::Edit), text(t!("bar.window").into(), false, 260.0, Hit::Window)]; }
                 v.into_iter().map(|(i, s)| text(s, false, 260.0, Hit::Native(i))).collect()
             }
-            "plugins" => self.plugins.lineup(&c.plugins, crate::plugin::Place::Bar).into_iter().map(|i| (i, &self.plugins.list[i])).filter(|p| p.1.visible()).map(|(i, p)| {
-                let ic = if p.bar.icon != 0 { c.bar_icon + 5.0 } else { 0.0 };
-                // 宽度取整到 8，数字跳动时相邻内容不跟着抖
-                let tw = if p.bar.text.is_empty() { 0.0 } else { (g.width(&p.bar.text, f, false).max(if p.wide.is_empty() { 0.0 } else { g.width(&p.wide, f, false) }) / 8.0).ceil() * 8.0 };
-                Piece { w: tw.min(320.0) + ic + 14.0 + if p.anim && !self.away() { 24.0 } else { 0.0 }, hit: Hit::Plug(i), d: D::Plug(i) }
-            }).collect(),
+            "plugins" => self.plugins.lineup(&c.plugins, crate::plugin::Place::Bar).into_iter().filter(|&i| self.plugins.list[i].zone.is_none()).filter_map(|i| self.plug_piece(i)).collect(),
             // 应用只能查到一个图标位置，托盘只放在主位
             "tray" if self.away() => vec![],
             "tray" => {
@@ -287,11 +297,20 @@ impl App {
         let c = self.cfg.o;
         let s = self.scale;
         let (sw, h) = ((self.screen.right - self.screen.left) as f32 / s, c.bar_total());
-        let top = if c.low() { self.screen.bottom - (h * s).round() as i32 } else { self.screen.top };
-        self.bar.surf.place(self.screen.left, top, self.screen.right - self.screen.left, (h * s).round() as i32);
+        let need_surf = self.plugins.list.iter()
+            .filter(|p| p.on && p.place == crate::plugin::Place::Bar && p.visible())
+            .map(|p| {
+                let bh0 = p.bar_box_h(c.bar_font, c.bar_h);
+                if p.has_bg() { (bh0 + 6.0).max(c.bar_h) } else { bh0.max(c.bar_h) }
+            })
+            .fold(c.bar_h, f32::max);
+        let surf_h = h.max(need_surf + 2.0 * c.bar_gap);
+        let top = if c.low() { self.screen.bottom - (surf_h * s).round() as i32 } else { self.screen.top };
+        self.bar.surf.place(self.screen.left, top, self.screen.right - self.screen.left, (surf_h * s).round() as i32);
         // 不贴边或不满宽时是悬浮条
         let pw = sw * c.bar_w / 100.0 - 2.0 * c.bar_gap;
-        let plate = R::new((sw - pw) / 2.0, c.bar_gap, pw, c.bar_h);
+        let py_bar = if c.low() { surf_h - h + c.bar_gap } else { c.bar_gap };
+        let plate = R::new((sw - pw) / 2.0, py_bar, pw, c.bar_h);
         let float = c.bar_gap > 0.0 || c.bar_w < 100.0;
         let rad = c.bar_radius.min(c.bar_h / 2.0);
         let mut look = c.bar_look();
@@ -322,6 +341,13 @@ impl App {
             }
         }
         let mut zones: [Vec<Piece>; 3] = std::array::from_fn(|z| self.cfg.zones[z].iter().flat_map(|m| self.pieces(crate::config::MODS[*m as usize].0, &tray)).collect());
+        for i in self.plugins.lineup(&self.cfg.plugins, crate::plugin::Place::Bar) {
+            if let Some(z) = self.plugins.list[i].zone.filter(|&z| (z as usize) < 3) {
+                if let Some(piece) = self.plug_piece(i) {
+                    if z == 2 { zones[2].insert(0, piece); } else { zones[z as usize].push(piece); }
+                }
+            }
+        }
         let pad = 8.0 + rad * 0.3;
         // 灵动岛占据正中，原本居中的模块移到右侧最前面
         let gap = self.island_gap();
@@ -365,7 +391,7 @@ impl App {
             let mut row: Vec<(&Piece, f32, f32)> = vec![];
             for (z, &(mut x, from, to)) in pos.iter().enumerate() { for p in &zones[z][from..to] { row.push((p, x, x)); x += p.w; } }
             // 点击范围延伸到屏幕边缘；拖动时也按各自的位置算
-            hits = row.iter().filter(|p| !matches!(p.0.d, D::Gap | D::Line)).map(|p| (R::new(p.1, 0.0, p.0.w, h), p.0.hit.clone())).collect();
+            hits = row.iter().filter(|p| !matches!(p.0.d, D::Gap | D::Line)).map(|p| (R::new(p.1, 0.0, p.0.w, surf_h), p.0.hit.clone())).collect();
             // 拖动排序：拿着的跟着鼠标，同类的滑过去让位
             let mut held = None;
             if let Some(k) = &b.carry {
@@ -405,7 +431,19 @@ impl App {
                 for &(p, _, x) in row.iter().enumerate().filter(|r| (Some(r.0) == held) == last).map(|r| r.1) {
                     let r = R::new(x, y, p.w, bh);
                     if let D::Line = p.d { g.fill(R::new(x + 5.0, y + bh * 0.24, 1.0, bh * 0.52), 0.0, g.line()); continue; }
-                    if b.hover.as_ref() == Some(&p.hit) { g.fill(R::new(r.x, y + 3.0, r.w, bh - 6.0), 5.0f32.max(rad - 3.0), g.hover()); }
+                    if b.hover.as_ref() == Some(&p.hit) {
+                        match &p.d {
+                            D::Plug(i) => {
+                                let pl = &plugins[*i];
+                                let box_h = pl.bar_box_h(f, bh);
+                                let py = if box_h <= bh - 4.0 { y + (bh - box_h) / 2.0 } else if c.low() { y + bh - 2.0 - box_h } else { y + 2.0 };
+                                let q = if pl.has_bg() { R::new(r.x + 1.5, py, (r.w - 3.0).max(4.0), box_h) } else { R::new(r.x, py, r.w, box_h) };
+                                let qrad = if pl.has_bg() { (q.h / 2.0).min(18.0) } else { 6.0f32.max(rad - 3.0) };
+                                g.fill(q, qrad, if pl.has_bg() { rgba(0xFFFFFF, if g.lit() { 0.08 } else { 0.14 }) } else { g.hover() });
+                            }
+                            _ => g.fill(R::new(r.x, y + 3.0, r.w, bh - 6.0), 5.0f32.max(rad - 3.0), g.hover()),
+                        }
+                    }
                     if let Some(k) = b.carry.as_ref().filter(|_| last) { g.lifted(R::new(x + 1.0, y + 2.5, p.w - 2.0, bh - 5.0), if c.bar_pill == 2 { bh / 2.0 - 2.5 } else { 6.0f32.max(rad - 2.5) }, k.lift()); }
                     match &p.d {
                         D::Gap | D::Line => continue,
@@ -486,12 +524,54 @@ impl App {
                             ic.rect = RECT { left: l + (x * s) as i32, top: t + (y * s) as i32, right: l + ((x + p.w) * s) as i32, bottom: t + (h * s) as i32 };
                         }
                         D::Plug(i) => {
-                            let l = &plugins[*i].bar;
+                            let pl = &plugins[*i];
+                            let l = &pl.bar;
+                            let pf = if pl.font > 0.0 { pl.font } else { f };
                             let col = l.color.map(|k| rgba(k, 1.0)).unwrap_or(fg);
-                            let mut x = x + 7.0;
-                            if l.icon != 0 { g.glyph(l.icon, R::new(x, y, c.bar_icon, bh), c.bar_icon - 1.0, col); x += c.bar_icon + 5.0; }
-                            g.text(&l.text, R::new(x, y, r.x + p.w - 6.0 - x - if plugins[*i].anim && !away { 24.0 } else { 0.0 }, bh), f, false, Al::L, col);
-                            if plugins[*i].anim && !away && eq.is_none() { eq = Some(R::new(r.x + p.w - 26.0, y, 20.0, bh)); }
+                            let box_h = pl.bar_box_h(f, bh);
+                            let py = if box_h <= bh - 4.0 {
+                                y + (bh - box_h) / 2.0
+                            } else if c.low() {
+                                y + bh - 2.0 - box_h
+                            } else {
+                                y + 2.0
+                            };
+                            let has_bg = pl.has_bg();
+                            if has_bg {
+                                let q = R::new(r.x + 1.5, py, (r.w - 3.0).max(4.0), box_h);
+                                let qrad = (q.h / 2.0).min(18.0);
+                                for (d, a) in [(2.4, 0.045), (1.1, 0.085)] {
+                                    g.stroke(R::new(q.x - d, q.y - d + 0.9, q.w + 2.0 * d, q.h + 2.0 * d), qrad + d, rgba(0, a * c.shadow), 1.4);
+                                }
+                                let bg_c = match pl.bg {
+                                    Some(k) => rgba(k, pl.bg_alpha),
+                                    None => if g.lit() { rgba(0x1C1C1E, pl.bg_alpha) } else { rgba(0xF8F8FA, pl.bg_alpha) },
+                                };
+                                g.fill(q, qrad, bg_c);
+                                match pl.bg_style {
+                                    1 => g.liquid(q, qrad),
+                                    2 => {
+                                        g.wash(q, qrad, &[rgba(0xFFFFFF, if g.lit() { 0.12 } else { 0.34 }), rgba(0xFFFFFF, 0.0)]);
+                                        g.stroke(q.inset(0.5), (qrad - 0.5).max(0.0), rgba(0xFFFFFF, if g.lit() { 0.22 } else { 0.65 }), 1.0);
+                                        g.stroke(q.inset(-0.35), qrad + 0.35, rgba(0, if g.lit() { 0.38 } else { 0.12 }), 0.7);
+                                    }
+                                    _ => {
+                                        g.stroke(q.inset(0.4), (qrad - 0.4).max(0.0), rgba(0xFFFFFF, if g.lit() { 0.14 } else { 0.35 }), 0.8);
+                                    }
+                                }
+                            }
+                            let mut x = x + if has_bg { 14.0 } else { 7.0 };
+                            let pad_r = if has_bg { 14.0 } else { 6.0 };
+                            if l.icon != 0 {
+                                let iw = (pf + 2.0).max(c.bar_icon);
+                                g.glyph(l.icon, R::new(x, py, iw, box_h), (pf - 1.0).max(11.0), col);
+                                x += iw + 5.0;
+                            }
+                            g.text(&l.text, R::new(x, py, (r.x + p.w - pad_r - x - if pl.anim && !away { 24.0 } else { 0.0 }).max(0.0), box_h), pf, pl.bold, Al::L, col);
+                            if pl.anim && !away && eq.is_none() {
+                                let eq_h = box_h.min(28.0);
+                                eq = Some(R::new(r.x + p.w - if has_bg { 32.0 } else { 26.0 }, py + (box_h - eq_h) / 2.0, 20.0, eq_h));
+                            }
                         }
                         D::Bell(n) => {
                             match &pics[3] { Some(b) => g.image(b, R::new(x + (p.w - c.bar_icon) / 2.0, mid - c.bar_icon / 2.0, c.bar_icon, c.bar_icon), if c.dnd { 0.45 } else { 1.0 }), None => g.glyph(if c.dnd { 0xE7ED } else { 0xEA8F }, r, c.bar_icon, fg) }
@@ -702,6 +782,10 @@ impl App {
             Hit::Control => self.open_control(At::BelowRight(r.x + r.w)),
             Hit::Clock => self.toggle(Kind::Clock, At::BelowRight(r.x + r.w)),
             Hit::Bell => self.open_notes(),
+            Hit::Plug(i) if btn != 1 && self.plugins.list.get(i).is_some_and(|p| matches!(p.click.as_str(), ":prev" | ":playpause" | ":next")) => {
+                let c = match self.plugins.list[i].click.as_str() { ":prev" => 0, ":playpause" => 1, _ => 2 };
+                self.bg(move || sys::media_cmd(c));
+            }
             Hit::Plug(i) if btn != 1 && self.plugins.list.get(i).is_some_and(|p| p.panel == "monitor") => self.open_monitor(At::BelowRight(r.x + r.w)),
             Hit::Plug(i) if btn != 1 && self.plugins.list.get(i).is_some_and(|p| p.panel == "custom") => { let id = self.plugins.list[i].id.clone(); self.open_panel(&id, At::Mid(r.x + r.w / 2.0)) }
             Hit::Plug(i) => { let m = self.plugin_menu(i); self.toggle(Kind::Menu(m), At::Below(r.x)) }

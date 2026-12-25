@@ -1498,7 +1498,19 @@ impl App {
             NOTE_ADMIN => if self.cfg.admin { self.flip("admin"); },
             NOTE_PICKED => {
                 let v = std::mem::take(&mut *PICKED.lock().unwrap());
-                for (k, f) in v { if let Some(n) = k.strip_prefix(crate::launcher::PICK) { self.group_picked(n, &f); } else { self.set_icon(&k, f); } }
+                for (k, f) in v {
+                    if let Some(rest) = k.strip_prefix("#color|") {
+                        if let Some((id, key)) = rest.split_once('|') {
+                            let old = self.cfg.clone();
+                            self.cfg.put(id, key, f);
+                            self.apply(&old);
+                        }
+                    } else if let Some(n) = k.strip_prefix(crate::launcher::PICK) {
+                        self.group_picked(n, &f);
+                    } else {
+                        self.set_icon(&k, f);
+                    }
+                }
             }
             _ => {}
         }
