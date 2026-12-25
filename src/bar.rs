@@ -8,6 +8,7 @@ use crate::tasks;
 use crate::*;
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::time::{Duration, Instant};
 use windows::Win32::Graphics::Direct2D::ID2D1Bitmap;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -196,6 +197,24 @@ fn arrange(w: [&[f32]; 3], x0: f32, x1: f32, isle: bool) -> [(f32, usize, usize)
     [(x0, 0, le), (c0, 0, ce), (r0, rs, w[2].len())]
 }
 
+#[derive(Clone, Debug)]
+pub struct DeskStash {
+    pub wins: Vec<isize>,
+    pub focus: isize,
+    pub prefs: bool,
+    pub at: Instant,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct DeskSettle {
+    pub order: Vec<isize>,
+    pub focus: isize,
+    pub prev_fg: isize,
+    pub rescue_late: bool,
+    pub quiet: Vec<isize>,
+    pub phase: u8,
+}
+
 /// 判断单屏「显示桌面」本次该还原 (true) 还是最小化 (false)
 fn decide_desktop_toggle(
     live: &[isize],
@@ -210,6 +229,36 @@ fn decide_desktop_toggle(
     if live.is_empty() && !prefs_vis { return true; }
     // 若当前未最小化的窗口全部都在上次暂存里（说明它们拒绝了最小化）且没有新窗口，则执行还原
     !prefs_vis && live.iter().all(|h| wins.contains(h))
+}
+
+fn pick_desktop_focus(live: &[isize], fg_now: isize, last_fg: isize) -> isize {
+    if live.contains(&fg_now) {
+        fg_now
+    } else if live.contains(&last_fg) {
+        last_fg
+    } else {
+        live.first().copied().unwrap_or(0)
+    }
+}
+
+fn restore_order(wins: &[isize], focus: isize) -> Vec<isize> {
+    let mut out = Vec::with_capacity(wins.len());
+    if focus != 0 && wins.contains(&focus) {
+        out.push(focus);
+    }
+    for &h in wins {
+        if !out.contains(&h) {
+            out.push(h);
+        }
+    }
+    out
+}
+
+fn should_refocus_desktop(cur_fg: isize, focus: isize, prev_fg: isize, order: &[isize], is_shell_or_own: bool) -> bool {
+    if focus == 0 || cur_fg == focus {
+        return false;
+    }
+    is_shell_or_own || cur_fg == prev_fg || order.contains(&cur_fg)
 }
 
 impl App {
@@ -720,7 +769,7 @@ impl App {
             }
         }
         // 插件只有左键能拖，右键照旧按下就出菜单
-        if let Some(h @ (Hit::Task(_) | Hit::Win(_) | Hit::Tray(..) | Hit::Plug(_) | Hit::ShowDesktop)) = hit.filter(|h| b == 0 || !matches!(h, Hit::Plug(_) | Hit::ShowDesktop)) {
+        if let Some(h @ (Hit::Task(_) | Hit::Win(_) | Hit::Tray(..) | Hit::Plug(_))) = hit.filter(|h| b == 0 || !matches!(h, Hit::Plug(_))) {
             if matches!(h, Hit::Task(_) | Hit::Win(_)) {
                 if self.pop.is_some() { self.take_front(); }
                 self.untimer(crate::app::T_HOVER);
@@ -752,14 +801,14 @@ impl App {
         if let Hit::Tray(hw, u) = d.hit { self.tray_send(hw, u, b, tray::Phase::Up); } else { self.bar_click(b, x, y); }
     }
     /// 拖到一半鼠标被抢走（弹出了系统对话框、锁屏）：就地放下，不会一直粘在鼠标上
-    pub fn bar_lost(&mut self) { if self.bar.hold.as_ref().is_some_and(|d| d.on) { self.bar_up(0, -1, -1); } }
+    pub fn bar_lost(&mut self) { if self.bar.hold.as_ref().is_some_and(|d| d.on) { self.bar_up(0, -1, -1); } else { self.bar.hold = None; } }
     /// 按住任务按钮或插件拖动：越过哪个就排到哪里。返回是否正在按住
     pub fn bar_drag(&mut self, x: i32, y: i32) -> bool {
         let lx = self.bar.surf.to_logical(x, y).0;
         // 单独放的插件在设置里换位置，这里只能点
         let fixed = matches!(self.bar.hold.as_ref().map(|d| &d.hit), Some(Hit::Plug(i)) if self.plugins.list.get(*i).is_some_and(|p| self.stands(p)));
         let Some(d) = &mut self.bar.hold else { return false };
-        if fixed || d.b != 0 || matches!(d.hit, Hit::Tray(..) | Hit::ShowDesktop) { return true; }
+        if fixed || d.b != 0 || matches!(d.hit, Hit::Tray(..)) { return true; }
         if !d.on {
             if (lx - d.x).abs() <= 8.0 { return true; }
             d.on = true;
@@ -801,41 +850,127 @@ impl App {
     /// 把启用的插件排到同一处的另一个插件那里；拖动时连续调用，松手后才保存
     pub fn plug_move(&mut self, id: &str, to: &str) { self.cfg.plug_move(id, to, &self.plugins.row(id)); }
 
+    /// 释放单屏「显示桌面」临时关闭的 DWM 过渡动画
+    pub fn desk_fx_release(&mut self) {
+        self.untimer(crate::app::T_DESK_FX);
+        if let Some(s) = self.desk_settle.take() {
+            for h in s.quiet {
+                tasks::set_transition_disabled(h, false);
+            }
+        }
+    }
+
+    /// 单屏「显示桌面」后的短周期收尾：对齐多进程异步还原的 Z 序、落稳焦点、恢复 DWM 过渡动画
+    pub fn desk_fx_tick(&mut self) {
+        self.untimer(crate::app::T_DESK_FX);
+        let Some(mut s) = self.desk_settle.take() else { return };
+        if !s.order.is_empty() {
+            if s.rescue_late {
+                for &h in s.order.iter().rev() {
+                    let w = tasks::hw(h);
+                    if unsafe { IsWindow(Some(w)).as_bool() && IsIconic(w).as_bool() } {
+                        tasks::restore_desktop_noactivate(h);
+                    }
+                }
+            }
+            tasks::restack_desktop(&s.order);
+            if s.focus != 0 {
+                let cur_fg = unsafe { GetForegroundWindow() }.0 as isize;
+                let is_shell_or_own = cur_fg == 0
+                    || crate::taskbar::pid_of(tasks::hw(cur_fg)) == std::process::id()
+                    || matches!(tasks::class_of(tasks::hw(cur_fg)).as_str(), "Progman" | "WorkerW" | "Shell_TrayWnd");
+                if should_refocus_desktop(cur_fg, s.focus, s.prev_fg, &s.order, is_shell_or_own) {
+                    tasks::focus_desktop(s.focus);
+                }
+            }
+        }
+        if s.phase <= 1 {
+            s.phase = 2;
+            self.desk_settle = Some(s);
+            self.timer(crate::app::T_DESK_FX, 140);
+        } else {
+            for h in s.quiet {
+                tasks::set_transition_disabled(h, false);
+            }
+            if self.desk_mute.as_ref().is_some_and(|(_, until)| Instant::now() >= *until) {
+                self.desk_mute = None;
+            }
+        }
+    }
+
     /// 对单个显示器独立执行「显示桌面 / 还原窗口」，不影响其他显示器
     fn toggle_monitor_desktop(&mut self, mon: isize) {
         let live = self.tasks.on_monitor(mon);
         let prefs_vis = self.prefs.as_ref().is_some_and(|p| !p.min && p.surf.shown.get() && crate::view::mon_of(p.surf.hwnd.0 as isize) == mon);
         let prefs_min = self.prefs.as_ref().is_some_and(|p| p.min);
         let restore = {
-            let st = self.desk_stash.get(&mon).map(|(v, p)| (v.as_slice(), *p));
+            let st = self.desk_stash.get(&mon).map(|s| (s.wins.as_slice(), s.prefs));
             decide_desktop_toggle(&live, prefs_vis, st, |h| {
                 let w = tasks::hw(h);
                 unsafe { IsWindow(Some(w)).as_bool() && IsIconic(w).as_bool() }
             }, prefs_min)
         };
+        let mut quiet: Vec<isize> = self.desk_settle.take().map(|s| s.quiet).unwrap_or_default();
+        let mut add_quiet = |h: isize| {
+            if !quiet.contains(&h) {
+                tasks::set_transition_disabled(h, true);
+                quiet.push(h);
+            }
+        };
         if restore {
-            if let Some((wins, sp)) = self.desk_stash.remove(&mon) {
-                let to_open: Vec<isize> = wins.into_iter().rev().filter(|&h| {
+            if let Some(stash) = self.desk_stash.remove(&mon) {
+                let prev_fg = unsafe { GetForegroundWindow() }.0 as isize;
+                let recent = stash.at.elapsed().as_millis() < 800;
+                let ordered = restore_order(&stash.wins, stash.focus);
+                let to_open: Vec<isize> = ordered.iter().copied().filter(|&h| {
                     let w = tasks::hw(h);
                     unsafe { IsWindow(Some(w)).as_bool() && IsIconic(w).as_bool() }
                 }).collect();
-                let last = to_open.len().saturating_sub(1);
-                for (i, h) in to_open.into_iter().enumerate() {
-                    tasks::restore_desktop(h, i == last && !sp);
+                for &h in &to_open { add_quiet(h); }
+                if recent {
+                    for &h in &ordered { add_quiet(h); }
                 }
-                if sp && self.prefs.as_ref().is_some_and(|p| p.min) {
+                self.desk_mute = Some((ordered.clone(), Instant::now() + Duration::from_millis(1500)));
+                self.flash.retain(|h| !ordered.contains(h));
+                for &h in to_open.iter().rev() {
+                    tasks::restore_desktop_noactivate(h);
+                }
+                let target_focus = if stash.prefs && self.prefs.as_ref().is_some_and(|p| p.min) {
                     self.home(|a| a.open_prefs());
+                    0
+                } else if stash.focus != 0 && ordered.contains(&stash.focus) {
+                    stash.focus
+                } else {
+                    to_open.first().copied().unwrap_or(0)
+                };
+                if target_focus != 0 {
+                    tasks::focus_desktop(target_focus);
                 }
+                self.desk_settle = Some(DeskSettle { order: ordered, focus: target_focus, prev_fg, rescue_late: recent, quiet, phase: 1 });
+                self.timer(crate::app::T_DESK_FX, 50);
+            } else if !quiet.is_empty() {
+                self.desk_settle = Some(DeskSettle { quiet, phase: 2, ..Default::default() });
+                self.timer(crate::app::T_DESK_FX, 140);
             }
             return;
         }
-        if live.is_empty() && !prefs_vis { return; }
-        for &h in &live { tasks::minimize_desktop(h); }
+        if live.is_empty() && !prefs_vis {
+            if !quiet.is_empty() {
+                self.desk_settle = Some(DeskSettle { quiet, phase: 2, ..Default::default() });
+                self.timer(crate::app::T_DESK_FX, 140);
+            }
+            return;
+        }
+        let focus = pick_desktop_focus(&live, unsafe { GetForegroundWindow() }.0 as isize, self.fg);
+        for &h in &live { add_quiet(h); }
+        for &h in live.iter().rev() { tasks::minimize_desktop(h); }
         if prefs_vis {
             if let Some(p) = &mut self.prefs { p.min = true; p.surf.show(false); }
             self.dirty_docks();
         }
-        self.desk_stash.insert(mon, (live, prefs_vis));
+        self.desk_stash.insert(mon, DeskStash { wins: live, focus, prefs: prefs_vis, at: Instant::now() });
+        self.desk_settle = Some(DeskSettle { order: vec![], focus: 0, prev_fg: 0, rescue_late: false, quiet, phase: 2 });
+        self.timer(crate::app::T_DESK_FX, 180);
     }
 
     /// 点击顶栏最右侧「显示桌面」按钮：0 仅当前屏 1 仅主屏 2 全部屏幕
@@ -1462,5 +1597,25 @@ mod tests {
         assert!(!f(&[], false, Some((&[1, 2], false)), |_| false, false));
         // 6. 仅设置了设置窗口被收起 -> 还原
         assert!(f(&[], false, Some((&[], true)), |_| false, true));
+    }
+    #[test]
+    fn desktop_focus_and_order() {
+        use super::{pick_desktop_focus, restore_order, should_refocus_desktop};
+        assert_eq!(pick_desktop_focus(&[10, 20, 30], 20, 30), 20);
+        assert_eq!(pick_desktop_focus(&[10, 20, 30], 99, 30), 30);
+        assert_eq!(pick_desktop_focus(&[10, 20, 30], 99, 88), 10);
+        assert_eq!(pick_desktop_focus(&[], 99, 88), 0);
+
+        assert_eq!(restore_order(&[10, 20, 30, 20], 30), vec![30, 10, 20]);
+        assert_eq!(restore_order(&[10, 20, 30], 99), vec![10, 20, 30]);
+        assert_eq!(restore_order(&[10, 20, 30], 0), vec![10, 20, 30]);
+
+        let ord = [30, 10, 20];
+        assert!(!should_refocus_desktop(30, 30, 5, &ord, false));
+        assert!(!should_refocus_desktop(0, 0, 5, &ord, true));
+        assert!(should_refocus_desktop(0, 30, 5, &ord, true));
+        assert!(should_refocus_desktop(5, 30, 5, &ord, false));
+        assert!(should_refocus_desktop(20, 30, 5, &ord, false));
+        assert!(!should_refocus_desktop(77, 30, 5, &ord, false));
     }
 }

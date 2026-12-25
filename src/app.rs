@@ -49,6 +49,7 @@ pub const T_APPS_TIP: usize = 27;
 pub const T_MENU_SUB: usize = 28;
 pub const T_TIPS: usize = 29;
 pub const T_SEEK: usize = 30;
+pub const T_DESK_FX: usize = 31;
 pub const T_UPDATE: usize = 40;
 pub const CORNERS: [&str; 9] = ["corner.none", "corner.apps", "corner.control", "corner.notes", "corner.tasks", "corner.desktop", "corner.lock", "corner.monitor", "corner.search"];
 
@@ -379,8 +380,12 @@ pub struct App {
     /// 窗口还在屏幕上时留下的预览帧，最小化后 DWM 缩略图绑不上
     pub shots: HashMap<isize, Instant>,
     shot_i: usize,
-    /// 各显示器「一键回桌面」暂存：(窗口 Z 序列表, 设置窗口是否被收起)
-    pub desk_stash: HashMap<isize, (Vec<isize>, bool)>,
+    /// 各显示器「一键回桌面」暂存状态
+    pub desk_stash: HashMap<isize, crate::bar::DeskStash>,
+    /// 单屏「显示桌面」后的短周期收尾（对齐多进程还原 Z 序、落稳焦点、恢复 DWM 动画）
+    pub desk_settle: Option<crate::bar::DeskSettle>,
+    /// 刚通过「显示桌面」还原的窗口短时间内忽略 HSHELL_FLASH，避免误报「有新消息」横幅
+    pub desk_mute: Option<(Vec<isize>, Instant)>,
 }
 pub fn pack_dir() -> std::path::PathBuf { crate::config::dir().join("icons") }
 fn pack() -> HashMap<String, String> {
@@ -390,6 +395,7 @@ fn pack() -> HashMap<String, String> {
 
 impl Drop for App {
     fn drop(&mut self) {
+        self.desk_fx_release();
         self.top.release();
         self.bot.release();
     }
@@ -473,7 +479,7 @@ impl App {
             top: AppBar::new(top, ABE_TOP), bot: AppBar::new(bot, ABE_BOTTOM), full: false, full_win: 0, pending: false, look: (0, 0, String::new()), closed_at: None,
             pop_from: String::new(), pressed: String::new(), win_order: vec![], tray_at: None, tray_menu: None, pending_launch: None, tray_drag: None, no_fx: vec![], redo_icon: vec![], fronts: vec![], busy: false, fit: Default::default(), at_corner: (0, 0),
             plugins, hot: 0, hot_bad: vec![], icons_due: false, status_due: false, prefs: None, tall: Default::default(), island: None, isle: Default::default(), undo: None, eq: None, level: Default::default(), lift: Default::default(), lift_at: Instant::now(), apps_geo: Default::default(), wheel: 0, dance: false, beating: false, beat_at: Instant::now(), eq2: None, born: Instant::now(),
-            sub: None, menu_sub_hwnd: 0, leave: false, eat: false, extra: Default::default(), used: Default::default(), caret: Default::default(), shimmer: Default::default(), glide: Default::default(), seen: Default::default(), note_open: Default::default(), cards: Default::default(), wraps: Default::default(), pack: pack(), shots: HashMap::new(), shot_i: 0, desk_stash: HashMap::new(),
+            sub: None, menu_sub_hwnd: 0, leave: false, eat: false, extra: Default::default(), used: Default::default(), caret: Default::default(), shimmer: Default::default(), glide: Default::default(), seen: Default::default(), note_open: Default::default(), cards: Default::default(), wraps: Default::default(), pack: pack(), shots: HashMap::new(), shot_i: 0, desk_stash: HashMap::new(), desk_settle: None, desk_mute: None,
             g, cfg, ctl, scale, screen, id, mon, rest: vec![], at: None, listers: vec![], st: Default::default(), room: vec![],
         };
         a.rebuild_rest(&all);
@@ -619,6 +625,7 @@ impl App {
     /// 启用的插件变了：按需开关媒体监听、灵动岛
     pub fn plug_sync(&mut self) {
         if self.away() { return self.home(|a| a.plug_sync()); }
+        media::set_lyric_offset(self.plugins.lyric_offset_ms());
         let (on, lyrics, online) = self.plugins.media_needs();
         media::want(on, lyrics, online, self.cfg.media_src, self.ctl);
         self.plug_tick();
@@ -639,7 +646,7 @@ impl App {
         if bar.is_none() { self.eq = None; }
         if isle && run { self.island_draw(); }
         // 正在换句时逐帧，其余时候等到下一句
-        let wait = media::get(|n| { let (v, c) = n.lines(); let p = n.position() + 0.15; let since = c.and_then(|c| v.get(c)).map(|l| p - l.0).unwrap_or(9.0); let next = v.get(c.map(|c| c + 1).unwrap_or(0)).map(|l| l.0 - p).unwrap_or(9.0); if open && since < crate::island::SLIDE + 0.03 { 15 } else { ((next * 1000.0) as u32).clamp(15, if open { 250 } else { 1000 }) } }).unwrap_or(250);
+        let wait = media::get(|n| { let (v, c) = n.lines(); let p = n.lyric_pos(); let since = c.and_then(|c| v.get(c)).map(|l| p - l.0).unwrap_or(9.0); let next = v.get(c.map(|c| c + 1).unwrap_or(0)).map(|l| l.0 - p).unwrap_or(9.0); if open && since < crate::island::SLIDE + 0.03 { 15 } else { ((next * 1000.0) as u32).clamp(15, if open { 250 } else { 1000 }) } }).unwrap_or(250);
         if run && isle { self.timer(T_ANIM, wait); } else { self.untimer(T_ANIM); }
     }
     /// 每个显示帧一次：音柱跟着声音走，上得快、落得慢；停止播放后缓缓归零再歇下来
@@ -1218,10 +1225,13 @@ impl App {
                 // 6 是标题或图标变了
                 if c & 0xFF == 6 && !self.redo_icon.contains(&h) && self.wins.iter().any(|w| w.hwnd == h) { self.redo_icon.push(h); }
                 match c & 0xFF {
-                    6 if c & 0x8000 != 0 => if h != self.fg && self.flash.insert(h) {
-                        // 只管常驻托盘的程序：聊天软件都在此列，安装包、编译器之类不算
-                        let exe = self.wins.iter().find(|w| w.hwnd == h).map(|w| w.exe.clone()).unwrap_or_default();
-                        if tray::ICONS.lock().unwrap().iter().any(|i| i.exe.eq_ignore_ascii_case(&exe)) { self.alert(&exe); }
+                    6 if c & 0x8000 != 0 => {
+                        let muted = self.desk_mute.as_ref().is_some_and(|(v, until)| Instant::now() < *until && v.contains(&h));
+                        if !muted && h != self.fg && self.flash.insert(h) {
+                            // 只管常驻托盘的程序：聊天软件都在此列，安装包、编译器之类不算
+                            let exe = self.wins.iter().find(|w| w.hwnd == h).map(|w| w.exe.clone()).unwrap_or_default();
+                            if tray::ICONS.lock().unwrap().iter().any(|i| i.exe.eq_ignore_ascii_case(&exe)) { self.alert(&exe); }
+                        }
                     },
                     4 => { self.flash.remove(&h); }
                     _ => {}
@@ -1283,6 +1293,7 @@ impl App {
             Ev::Timer(T_FIT) => self.each(|a| a.fit()),
             Ev::Timer(T_TUCK) => self.each(|a| a.tuck()),
             Ev::Timer(T_DESK) => { self.untimer(T_DESK); crate::desk::settle(); }
+            Ev::Timer(T_DESK_FX) => self.desk_fx_tick(),
             Ev::Timer(T_TRAY_MENU) => self.home(|a| a.tray_menu_tick()),
             Ev::Timer(T_TRAY_OPEN) => { self.untimer(T_TRAY_OPEN); self.home(|a| a.tray_drag_open_pop()); }
             Ev::Timer(T_APPS_TIP) => { self.untimer(T_APPS_TIP); self.on_pop(|a| a.apps_tip_fire()); }

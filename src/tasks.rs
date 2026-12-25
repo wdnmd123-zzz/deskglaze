@@ -383,27 +383,65 @@ fn command(h: isize, c: u32, op: Op) {
     if r.is_err_and(|e| e.code() == E_ACCESSDENIED) { admin::send(op, h); }
 }
 pub fn minimize(h: isize) { command(h, SC_MINIMIZE, Op::Min); }
-/// 单屏「显示桌面」用的最小化：常规窗口发 SC_MINIMIZE，无最小化按钮的无边框窗口用异步最小化兜底
-pub fn minimize_desktop(h: isize) {
+/// 临时开关单扇窗口的 DWM 过渡动画（用于一键回桌面批量收起/还原）
+pub fn set_transition_disabled(h: isize, off: bool) {
     let w = hw(h);
-    let has_box = (unsafe { GetWindowLongW(w, GWL_STYLE) } as u32 & WS_MINIMIZEBOX.0) != 0;
-    if has_box {
-        minimize(h);
-    } else if !unsafe { ShowWindowAsync(w, SW_MINIMIZE) }.as_bool() {
-        admin::send(Op::Min, h);
+    unsafe {
+        if !IsWindow(Some(w)).as_bool() { return; }
+        let v = windows::core::BOOL::from(off);
+        let _ = DwmSetWindowAttribute(w, DWMWA_TRANSITIONS_FORCEDISABLED, &v as *const _ as _, 4);
     }
 }
 
-/// 还原被单屏「显示桌面」收起的窗口；保留原本的最大化状态，focus 为真时同时拉到前台
-pub fn restore_desktop(h: isize, focus: bool) {
+/// 单屏「显示桌面」用的最小化：无激活异步最小化，不触发连环焦点切换并保留最大化状态
+pub fn minimize_desktop(h: isize) {
+    let w = hw(h);
+    unsafe {
+        if !IsWindow(Some(w)).as_bool() || IsIconic(w).as_bool() { return; }
+        if !ShowWindowAsync(w, SW_SHOWMINNOACTIVE).as_bool() {
+            admin::send(Op::Min, h);
+        }
+    }
+}
+
+/// 无激活异步还原最小化窗口（仅对 IsIconic 窗口调用，保留最大化状态且不触发任务栏闪烁）
+pub fn restore_desktop_noactivate(h: isize) {
     let w = hw(h);
     unsafe {
         if !IsWindow(Some(w)).as_bool() || !IsIconic(w).as_bool() { return; }
-        if !ShowWindowAsync(w, SW_RESTORE).as_bool() {
+        if !ShowWindowAsync(w, SW_SHOWNOACTIVATE).as_bool() {
+            admin::send(Op::Restore, h);
+        }
+    }
+}
+
+/// 将指定窗口拉回前台；若仍处于最小化状态则先无激活还原
+pub fn focus_desktop(h: isize) {
+    let w = hw(h);
+    unsafe {
+        if !IsWindow(Some(w)).as_bool() || !IsWindowVisible(w).as_bool() { return; }
+        if IsIconic(w).as_bool() && !ShowWindowAsync(w, SW_SHOWNOACTIVATE).as_bool() {
             admin::send(Op::Restore, h);
             return;
         }
-        if focus && !SetForegroundWindow(w).as_bool() { SwitchToThisWindow(w, true); }
+        if GetForegroundWindow() == w { return; }
+        if !SetForegroundWindow(w).as_bool() { SwitchToThisWindow(w, true); }
+    }
+}
+
+/// 按给定从前到后顺序对齐非置顶窗口的 Z 序，避免多进程异步还原相互遮挡
+pub fn restack_desktop(order: &[isize]) {
+    let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS;
+    let mut prev: Option<HWND> = None;
+    for &h in order {
+        let w = hw(h);
+        unsafe {
+            if !IsWindow(Some(w)).as_bool() || !IsWindowVisible(w).as_bool() || IsIconic(w).as_bool() { continue; }
+            if (GetWindowLongW(w, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0) != 0 { continue; }
+            let after = prev.unwrap_or(HWND_TOP);
+            let _ = SetWindowPos(w, Some(after), 0, 0, 0, 0, flags);
+            prev = Some(w);
+        }
     }
 }
 pub fn close(h: isize) { command(h, SC_CLOSE, Op::Close); }

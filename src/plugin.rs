@@ -309,6 +309,8 @@ pub struct Plugin {
     pub pad_y: f32,
     /// 左键点击快捷动作（如 :playpause / :next / :prev；空则打开菜单）
     pub click: String,
+    /// 歌词时间偏移（毫秒，-5000..=5000；正数提前、负数延后）
+    pub lyric_offset: i32,
 }
 
 impl Plugin {
@@ -367,6 +369,7 @@ impl Plugin {
                 "anim" => p.anim = v == "bars" || v == "1",
                 "cover" => p.cover = v == "1",
                 "lyrics" => p.online = v == "online" || v == "1",
+                "lyric_offset" => p.lyric_offset = v.parse::<f32>().ok().filter(|x| x.is_finite()).map(|x| x.round().clamp(-5000.0, 5000.0) as i32).unwrap_or(0),
                 "place" => p.place = match v { "dock" => Place::Dock, "island" => Place::Island, _ => Place::Bar },
                 // 1 是由脚本决定，其他是活动的内容
                 "island" => { p.isle_on = !matches!(v, "" | "0"); p.isle_t = if matches!(v, "" | "0" | "1") { None } else { crate::panel::isle(v) }; }
@@ -899,6 +902,9 @@ impl Host {
         let js = self.list.iter().any(|p| p.on && !p.js.is_empty() && p.perms.iter().any(|x| x == "media"));
         (js || v().next().is_some(), v().any(|p| p.text.contains("{lyric}") || p.place == Place::Island), v().any(|p| p.online))
     }
+    pub fn lyric_offset_ms(&self) -> i32 {
+        self.list.iter().find(|p| p.on && p.music() && p.lyric_offset != 0).map(|p| p.lyric_offset).unwrap_or(0)
+    }
     /// 换歌、暂停、拖动进度时立即更新相关插件
     pub fn media_changed(&mut self) {
         for p in self.list.iter_mut().filter(|p| p.on && p.music()) { p.next = Some(Instant::now()); }
@@ -1428,7 +1434,7 @@ mod tests {
 
     #[test]
     fn bar_style() {
-        let s = "name=歌词\ncolor={@color}\ncolor_custom={@hex}\nfont={@font}\nbold={@bold}\nmax_w={@max_w}\nbg={@bg}\nbg_custom={@bg_hex}\nbg_alpha={@bg_alpha}\nbg_style={@bg_style}\npad_y={@pad_y}\nclick={@click}\nzone={@zone}\nset=color | 颜色 | color\nset=hex | 自定义 | text\nset=font | 字号 | slider 10 24 1 14 px\nset=bold | 加粗 | switch 0\nset=max_w | 宽度 | slider 160 800 20 420 px\nset=bg | 底色 | color\nset=bg_hex | 自定义底色 | text\nset=bg_alpha | 透明度 | slider 0 100 5 0 %\nset=bg_style | 样式 | choice 液态玻璃:glass; 柔和磨砂:frost; 纯色:solid; 无:none\nset=pad_y | 边距 | slider 2 14 1 6 px\nset=click | 点击 | choice 播放 / 暂停::playpause; 菜单:\nset=zone | 位置 | choice 居中:center; 左侧:left; 右侧:right; 自动:auto\n";
+        let s = "name=歌词\ncolor={@color}\ncolor_custom={@hex}\nfont={@font}\nbold={@bold}\nmax_w={@max_w}\nbg={@bg}\nbg_custom={@bg_hex}\nbg_alpha={@bg_alpha}\nbg_style={@bg_style}\npad_y={@pad_y}\nclick={@click}\nzone={@zone}\nlyric_offset={@lyric_offset}\nset=color | 颜色 | color\nset=hex | 自定义 | text\nset=font | 字号 | slider 10 24 1 14 px\nset=bold | 加粗 | switch 0\nset=max_w | 宽度 | slider 160 800 20 420 px\nset=bg | 底色 | color\nset=bg_hex | 自定义底色 | text\nset=bg_alpha | 透明度 | slider 0 100 5 0 %\nset=bg_style | 样式 | choice 液态玻璃:glass; 柔和磨砂:frost; 纯色:solid; 无:none\nset=pad_y | 边距 | slider 2 14 1 6 px\nset=click | 点击 | choice 播放 / 暂停::playpause; 菜单:\nset=zone | 位置 | choice 居中:center; 左侧:left; 右侧:right; 自动:auto\nset=lyric_offset | 偏移 | slider -2000 2000 50 0 ms\n";
         let p = Plugin::parse_in("zh", "lyrics", PathBuf::new(), s.into(), &[
             ("lyrics".into(), "color".into(), "#112233".into()),
             ("lyrics".into(), "hex".into(), "".into()),
@@ -1442,9 +1448,10 @@ mod tests {
             ("lyrics".into(), "pad_y".into(), "6".into()),
             ("lyrics".into(), "click".into(), ":playpause".into()),
             ("lyrics".into(), "zone".into(), "center".into()),
+            ("lyrics".into(), "lyric_offset".into(), "-250".into()),
         ]);
         assert_eq!((p.color, p.font, p.bold, p.max_w), (Some(0x112233), 18.0, true, 520.0));
-        assert_eq!((p.bg, p.zone, p.bg_style, p.pad_y, p.click.as_str()), (Some(0x445566), Some(1), 2, 6.0, ":playpause"));
+        assert_eq!((p.bg, p.zone, p.bg_style, p.pad_y, p.click.as_str(), p.lyric_offset), (Some(0x445566), Some(1), 2, 6.0, ":playpause", -250));
         assert!(p.has_bg());
         assert!((p.bg_alpha - 0.6).abs() < 0.001);
         let p2 = Plugin::parse_in("zh", "lyrics", PathBuf::new(), s.into(), &[
@@ -1454,8 +1461,9 @@ mod tests {
             ("lyrics".into(), "bg_alpha".into(), "25".into()),
             ("lyrics".into(), "pad_y".into(), "6".into()),
             ("lyrics".into(), "zone".into(), "auto".into()),
+            ("lyrics".into(), "lyric_offset".into(), "150".into()),
         ]);
-        assert_eq!((p2.color, p2.zone, p2.bg_style), (Some(0xABCDEF), None, 1));
+        assert_eq!((p2.color, p2.zone, p2.bg_style, p2.lyric_offset), (Some(0xABCDEF), None, 1, 150));
         assert_eq!(p2.bar_box_h(13.0, 30.0), 36.0);
         let p3 = Plugin::parse_in("zh", "lyrics", PathBuf::new(), s.into(), &[
             ("lyrics".into(), "bg_style".into(), "none".into()),

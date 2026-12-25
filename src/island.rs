@@ -916,7 +916,7 @@ impl App {
                             else {
                                 // 换句时整体向上滑一行
                                 let cur = cur.map(|c| c as i32).unwrap_or(-1);
-                                let e = if cur >= 0 { ease(((pos + 0.15 - v[cur as usize].0) / SLIDE) as f32) } else { 1.0 };
+                                let e = if cur >= 0 { ease(((n.lyric_pos_at(pos) - v[cur as usize].0) / SLIDE) as f32) } else { 1.0 };
                                 let half = rows as i32 / 2;
                                 g.clip(Some(area));
                                 for j in -half - 1..=half + 1 {
@@ -1108,7 +1108,7 @@ impl App {
                         let (text, lead) = (&b.text, p.cover || b.icon != 0 || b.value.is_some());
                         if lead { badge(g, act, q); }
                         // 歌词换句时从下面滑上来
-                        let k = media::get(|n| { let (v, c) = n.lines(); c.and_then(|c| v.get(c)).filter(|l| l.1 == *text).map(|l| ease(((n.position() + 0.15 - l.0) / 0.3) as f32)) }).flatten().unwrap_or(1.0);
+                        let k = media::get(|n| { let (v, c) = n.lines(); c.and_then(|c| v.get(c)).filter(|l| l.1 == *text).map(|l| ease(((n.lyric_pos() - l.0) / 0.3) as f32)) }).flatten().unwrap_or(1.0);
                         let (a, b) = (if lead { tx } else { r.x + 14.0 }, if p.anim { r.x + r.w - 38.0 } else { e });
                         g.text(text, R::new(a, r.y + (1.0 - k) * 9.0, b - a, r.h), 12.5, bar_bold, Al::L, C { a: 0.25 + 0.75 * k, ..white });
                         if p.anim { beats(g, R::new(r.x + r.w - 32.0, r.y + r.h * 0.22, 20.0, r.h * 0.56)); }

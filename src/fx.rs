@@ -81,7 +81,7 @@ pub fn stop() {
 /// 恢复所有仍处于透明状态的窗口（上次异常退出留下的也包括在内）
 pub fn rescue() {
     unsafe extern "system" fn cb(h: HWND, _: LPARAM) -> BOOL {
-        if !GetPropW(h, MARK).0.is_null() { fade(h, false); }
+        if !GetPropW(h, MARK).0.is_null() && !IsHungAppWindow(h).as_bool() { fade(h, false); }
         true.into()
     }
     unsafe { let _ = EnumWindows(Some(cb), LPARAM(0)); }
