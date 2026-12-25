@@ -1,4 +1,4 @@
-//! 系统状态与控制：音量、亮度、网络、电量、无线、输入法、主题、媒体、虚拟桌面、自启动。
+//! 系统状态与控制：音量、亮度、网络、电量、无线、输入法、主题、媒体、虚拟桌面。
 use windows::core::{implement, interface, w, IUnknown, IUnknown_Vtbl, Interface, GUID, HRESULT, HSTRING, PCWSTR};
 use windows::Devices::Radios::*;
 use windows::Media::Control::*;
@@ -15,11 +15,11 @@ use windows::Win32::System::Registry::*;
 use windows::Win32::System::IO::DeviceIoControl;
 use windows::Win32::UI::Input::Ime::ImmGetDefaultIMEWnd;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
+use windows::Win32::UI::TextServices::{CLSID_TF_InputProcessorProfiles, ITfInputProcessorProfileMgr, GUID_TFCAT_TIP_KEYBOARD, TF_INPUTPROCESSORPROFILE, TF_PROFILETYPE_INPUTPROCESSOR};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 const THEME: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize");
 const DEVICE_NAME: PROPERTYKEY = PROPERTYKEY { fmtid: GUID::from_u128(0xa45c254e_df1c_4efd_8020_67d146a850e0), pid: 14 };
-const RUN: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
 
 fn reg_dw(k: PCWSTR, v: PCWSTR) -> Option<u32> {
     let (mut x, mut n) = (0u32, 4u32);
@@ -58,30 +58,6 @@ pub fn set_dark(on: bool) {
         }
         let s = w!("ImmersiveColorSet");
         let _ = SendNotifyMessageW(HWND_BROADCAST, WM_SETTINGCHANGE, WPARAM(0), LPARAM(s.0 as isize));
-    }
-}
-
-pub fn autostart() -> bool {
-    unsafe { RegGetValueW(HKEY_CURRENT_USER, RUN, w!("DeskGlaze"), RRF_RT_REG_SZ, None, None, None) }.is_ok()
-}
-pub fn set_autostart(on: bool) {
-    unsafe {
-        if on {
-            let Ok(e) = std::env::current_exe() else { return };
-            let s: Vec<u16> = format!("\"{}\"", e.display()).encode_utf16().chain([0]).collect();
-            let _ = RegSetKeyValueW(HKEY_CURRENT_USER, RUN, w!("DeskGlaze"), REG_SZ.0, Some(s.as_ptr() as _), (s.len() * 2) as u32);
-        } else {
-            let _ = RegDeleteKeyValueW(HKEY_CURRENT_USER, RUN, w!("DeskGlaze"));
-        }
-    }
-}
-
-/// 旧名的自启项换成新名，指向当前程序
-pub fn migrate_autostart() {
-    unsafe {
-        if RegGetValueW(HKEY_CURRENT_USER, RUN, w!("PerfreeDock"), RRF_RT_REG_SZ, None, None, None).is_err() { return; }
-        set_autostart(true);
-        if autostart() { let _ = RegDeleteKeyValueW(HKEY_CURRENT_USER, RUN, w!("PerfreeDock")); }
     }
 }
 
@@ -425,14 +401,68 @@ pub fn media_cmd(c: u8) {
 
 // ---------- 输入法 ----------
 
+/// 正在用的输入法：语言、输入法、它的哪一种方案。普通键盘布局的后两项是空的
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Tip { pub lang: u16, clsid: GUID, profile: GUID }
+
+/// 整个桌面当前的输入法。
+/// 系统按线程记着这个值，线程第一次问过之后，别处按 Win+空格 换了它也不更新；
+/// 只有新线程（且是单线程套间）问到的才是现在的，所以每次都另开一个
+pub fn tip() -> Option<Tip> {
+    // 开着「为每个应用窗口使用不同的输入法」时，问到的不一定是前台窗口的：宁可不画图标也不画错
+    let mut own = windows::core::BOOL(0);
+    if unsafe { SystemParametersInfoW(SPI_GETTHREADLOCALINPUTSETTINGS, 0, Some(&mut own as *mut _ as _), Default::default()) }.is_ok() && own.as_bool() { return None; }
+    std::thread::Builder::new().stack_size(256 * 1024).spawn(|| unsafe {
+        CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().ok()?;
+        let r = (|| {
+            let m: ITfInputProcessorProfileMgr = CoCreateInstance(&CLSID_TF_InputProcessorProfiles, None, CLSCTX_INPROC_SERVER).ok()?;
+            let mut p = TF_INPUTPROCESSORPROFILE::default();
+            m.GetActiveProfile(&GUID_TFCAT_TIP_KEYBOARD, &mut p).ok()?;
+            let tip = p.dwProfileType == TF_PROFILETYPE_INPUTPROCESSOR;
+            Some(Tip { lang: p.langid, clsid: if tip { p.clsid } else { GUID::zeroed() }, profile: if tip { p.guidProfile } else { GUID::zeroed() } })
+        })();
+        CoUninitialize();
+        r
+    }).ok()?.join().ok()?
+}
+
+/// 最后一次键盘鼠标操作：(时刻, 过去了多少毫秒)
+pub fn last_input() -> (u32, u32) {
+    let mut l = LASTINPUTINFO { cbSize: size_of::<LASTINPUTINFO>() as u32, ..Default::default() };
+    unsafe { let _ = GetLastInputInfo(&mut l); (l.dwTime, windows::Win32::System::SystemInformation::GetTickCount().wrapping_sub(l.dwTime)) }
+}
+
+/// 输入法安装时登记的图标，写成「文件|序号」；没登记则为空
+pub fn tip_icon(t: &Tip) -> String {
+    if t.clsid == GUID::zeroed() { return String::new(); }
+    let k = HSTRING::from(format!("SOFTWARE\\Microsoft\\CTF\\TIP\\{{{:?}}}\\LanguageProfile\\0x{:08x}\\{{{:?}}}", t.clsid, t.lang, t.profile));
+    [HKEY_LOCAL_MACHINE, HKEY_CURRENT_USER].into_iter().find_map(|root| {
+        let mut b = [0u16; 520];
+        let mut n = size_of_val(&b) as u32;
+        unsafe { RegGetValueW(root, &k, w!("IconFile"), RRF_RT_REG_SZ, None, Some(b.as_mut_ptr() as _), Some(&mut n)) }.ok().ok()?;
+        let f = String::from_utf16_lossy(&b[..b.iter().position(|c| *c == 0)?]);
+        let (mut i, mut n) = (0u32, 4u32);
+        let _ = unsafe { RegGetValueW(root, &k, w!("IconIndex"), RRF_RT_REG_DWORD, None, Some(&mut i as *mut _ as _), Some(&mut n)) };
+        (!f.is_empty()).then(|| format!("{f}|{}", i as i32))
+    }).unwrap_or_default()
+}
+
+/// 前台窗口的键盘语言（主语言编号）
+fn lang_of(h: HWND) -> usize { unsafe { GetKeyboardLayout(GetWindowThreadProcessId(h, None)).0 as usize & 0x3FF } }
+fn focus_of(fg: HWND) -> HWND {
+    unsafe {
+        let mut gi = GUITHREADINFO { cbSize: size_of::<GUITHREADINFO>() as u32, ..Default::default() };
+        if GetGUIThreadInfo(GetWindowThreadProcessId(fg, None), &mut gi).is_ok() && !gi.hwndFocus.0.is_null() { gi.hwndFocus } else { fg }
+    }
+}
+/// 这个输入法和前台窗口的语言对得上
+pub fn tip_fits(t: &Tip, fg: HWND) -> bool { t.lang as usize & 0x3FF == lang_of(focus_of(fg)) }
+
 /// 前台窗口的输入状态：「中」「英」或语言缩写
 pub fn ime(fg: HWND) -> String {
     unsafe {
-        let tid = GetWindowThreadProcessId(fg, None);
-        let mut gi = GUITHREADINFO { cbSize: size_of::<GUITHREADINFO>() as u32, ..Default::default() };
-        let f = if GetGUIThreadInfo(tid, &mut gi).is_ok() && !gi.hwndFocus.0.is_null() { gi.hwndFocus } else { fg };
-        let lang = GetKeyboardLayout(GetWindowThreadProcessId(f, None)).0 as usize & 0x3FF;
-        match lang {
+        let f = focus_of(fg);
+        match lang_of(f) {
             0x04 => {
                 let iw = ImmGetDefaultIMEWnd(f);
                 if iw.0.is_null() { return "中".into(); }
@@ -551,5 +581,31 @@ mod tests {
         assert_eq!(parse_hotkey("f12"), Some((0, 0x7B)));
         assert_eq!((parse_hotkey(" Win "), parse_hotkey("win+e")), (Some((8, 0xE8)), Some((8, 0x45))));
         for bad in ["t", "ctrl", "ctrl+t+y", "ctrl+f99", "", "ctrl+啊"] { assert_eq!(parse_hotkey(bad), None, "{bad}"); }
+    }
+}
+
+#[cfg(test)]
+mod tip_tests {
+    use super::*;
+    /// 真的按 Win+空格 切走再切回来，要装着两个以上输入法，只手动运行：cargo test live_tip -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn live_tip() {
+        unsafe { let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED); }
+        let next = || { crate::tasks::keys(&[VK_LWIN, VK_SPACE]); std::thread::sleep(std::time::Duration::from_millis(1200)); tip() };
+        let a = tip();
+        let b = next();
+        let mut c = next();
+        for _ in 0..6 { if c == a { break; } c = next(); }
+        let used = || unsafe {
+            let mut t = [FILETIME::default(); 4];
+            let [x, y, k, u] = &mut t;
+            let _ = windows::Win32::System::Threading::GetProcessTimes(windows::Win32::System::Threading::GetCurrentProcess(), x, y, k, u);
+            (t[2].dwLowDateTime as u64 + t[3].dwLowDateTime as u64) / 10
+        };
+        let (t, u) = (std::time::Instant::now(), used());
+        for _ in 0..200 { tip(); }
+        println!("{:?} -> {:?} -> {:?}；每次 {:?}，占处理器 {} 微秒", a.map(|t| tip_icon(&t)), b.map(|t| tip_icon(&t)), c.map(|t| tip_icon(&t)), t.elapsed() / 200, (used() - u) / 200);
+        assert!(a.is_some() && a != b && a == c);
     }
 }

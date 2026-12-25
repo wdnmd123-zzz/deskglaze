@@ -28,6 +28,8 @@ pub struct Win {
     pub title: String,
     /// 所在的显示器
     pub mon: isize,
+    /// 在别的虚拟桌面上，这里不列出（见 App::scan）
+    pub away: bool,
     /// Java / Python 程序怎样再次打开：(程序, 参数)；空的是没有把握，不能固定
     pub open: (String, String),
 }
@@ -191,6 +193,8 @@ pub fn class_of(h: HWND) -> String {
 }
 
 pub fn cloaked(h: HWND) -> u32 {
+    #[cfg(feature = "shot")]
+    if crate::shot::away(h) { return 2; }
     let mut c = 0u32;
     unsafe { let _ = DwmGetWindowAttribute(h, DWMWA_CLOAKED, &mut c as *mut _ as _, 4); }
     c
@@ -214,23 +218,26 @@ impl Tasks {
         Tasks { cache: HashMap::new(), vdm: unsafe { CoCreateInstance(&VirtualDesktopManager, None, CLSCTX_ALL).ok() } }
     }
 
-    fn eligible(&self, h: HWND) -> bool {
+    /// 会不会出现在任务栏上；会的话，是不是在别的虚拟桌面上
+    fn eligible(&self, h: HWND) -> Option<bool> {
         unsafe {
-            if !IsWindowVisible(h).as_bool() { return false; }
+            if !IsWindowVisible(h).as_bool() { return None; }
             let ex = WINDOW_EX_STYLE(GetWindowLongW(h, GWL_EXSTYLE) as u32);
             let app = ex.contains(WS_EX_APPWINDOW);
-            if ex.contains(WS_EX_TOOLWINDOW) && !app { return false; }
-            if ex.contains(WS_EX_NOACTIVATE) && !app { return false; }
+            if ex.contains(WS_EX_TOOLWINDOW) && !app { return None; }
+            if ex.contains(WS_EX_NOACTIVATE) && !app { return None; }
             let owner = GetWindow(h, GW_OWNER).unwrap_or_default();
-            if !owner.0.is_null() && !app { return false; }
-            if !GetPropW(h, w!("ITaskList_Deleted")).0.is_null() { return false; }
-            match cloaked(h) {
-                0 => {}
+            if !owner.0.is_null() && !app { return None; }
+            if !GetPropW(h, w!("ITaskList_Deleted")).0.is_null() { return None; }
+            let away = match cloaked(h) {
+                0 => false,
+                #[cfg(feature = "shot")]
+                2 if crate::shot::away(h) => true,
                 // 被 Shell 隐藏：其他虚拟桌面上的真实窗口要保留，挂起的 UWP 幽灵窗口要丢弃
-                2 => if self.vdm.as_ref().and_then(|v| v.IsWindowOnCurrentVirtualDesktop(h).ok()).is_none_or(|b| b.as_bool()) { return false },
-                _ => return false,
-            }
-            !matches!(class_of(h).as_str(), "Progman" | "WorkerW" | "Shell_TrayWnd" | "Windows.UI.Core.CoreWindow")
+                2 if self.vdm.as_ref().and_then(|v| v.IsWindowOnCurrentVirtualDesktop(h).ok()).is_some_and(|b| !b.as_bool()) => true,
+                _ => return None,
+            };
+            (!matches!(class_of(h).as_str(), "Progman" | "WorkerW" | "Shell_TrayWnd" | "Windows.UI.Core.CoreWindow")).then_some(away)
         }
     }
 
@@ -244,7 +251,7 @@ impl Tasks {
         let me = std::process::id();
         let mut out = vec![];
         for h in all {
-            if !self.eligible(h) { continue; }
+            let Some(away) = self.eligible(h) else { continue };
             let pid = crate::taskbar::pid_of(h);
             if pid == me { continue; }
             let id = h.0 as isize;
@@ -263,7 +270,7 @@ impl Tasks {
             // 商店版 Python 不能直接从安装目录打开
             let open = prog.as_ref().filter(|p| !p.0.args.is_empty() && !exe.to_lowercase().contains("\\windowsapps\\")).map(|p| (p.1.clone(), p.0.args.clone())).unwrap_or_default();
             let key = prog.map(|p| p.0.key).unwrap_or_else(|| key_for(&exe, &aumid));
-            out.push(Win { hwnd: id, key, exe, aumid, title, mon: crate::view::note_mon(id), open });
+            out.push(Win { hwnd: id, key, exe, aumid, title, mon: crate::view::note_mon(id), away, open });
         }
         self.cache.retain(|k, _| out.iter().any(|w| w.hwnd == *k));
         crate::view::keep_mons(|k| out.iter().any(|w| w.hwnd == k));
@@ -283,7 +290,7 @@ impl Tasks {
         let me = std::process::id();
         let mut out = vec![];
         for h in all {
-            if !self.eligible(h) { continue; }
+            if self.eligible(h) != Some(false) { continue; }
             if crate::taskbar::pid_of(h) == me { continue; }
             if cloaked(h) != 0 { continue; }
             if unsafe { IsIconic(h) }.as_bool() { continue; }
@@ -579,8 +586,20 @@ pub fn stock_icon(id: SHSTOCKICONID) -> Option<Pixels> {
     unsafe {
         let mut i = SHSTOCKICONINFO { cbSize: size_of::<SHSTOCKICONINFO>() as u32, ..Default::default() };
         SHGetStockIconInfo(id, SHGSI_ICONLOCATION, &mut i).ok()?;
+        res_icon(PCWSTR(i.szPath.as_ptr()), i.iIcon, 96)
+    }
+}
+/// 「文件|序号」指明的图标
+pub fn file_icon(s: &str, size: i32) -> Option<Pixels> {
+    let (f, i) = s.rsplit_once('|')?;
+    res_icon(&HSTRING::from(f), i.parse().ok()?, size)
+}
+fn res_icon(file: impl windows::core::Param<PCWSTR>, i: i32, size: i32) -> Option<Pixels> {
+    unsafe {
         let mut ic = HICON::default();
-        SHDefExtractIconW(PCWSTR(i.szPath.as_ptr()), i.iIcon, 0, Some(&mut ic), None, 96).ok().ok()?;
+        // 文件里没有这个图标时返回 S_FALSE，不给图标
+        SHDefExtractIconW(file, i, 0, Some(&mut ic), None, size as u32).ok().ok()?;
+        if ic.is_invalid() { return None; }
         let p = crate::gfx::hicon_pixels(ic);
         let _ = DestroyIcon(ic);
         p

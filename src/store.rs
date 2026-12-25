@@ -17,8 +17,8 @@ pub const HOME: &str = "https://github.com/perfree/deskglaze-plugins";
 const FAST: [&str; 2] = ["https://gh-proxy.com/", "https://ghproxy.net/"];
 /// 分类；清单里写的不在其中时归入最后一个
 /// 各分类显示的名称，与 KINDS 一一对应；清单里写的始终是中文
-pub const NAMES: [&str; 6] = ["store.kind.system", "store.kind.music", "store.kind.time", "store.kind.work", "store.kind.life", "store.kind.other"];
-pub const KINDS: [&str; 6] = ["系统", "音乐", "时间", "效率", "生活", "其他"];
+pub const NAMES: [&str; 7] = ["store.kind.system", "store.kind.music", "store.kind.time", "store.kind.work", "store.kind.life", "store.kind.theme", "store.kind.other"];
+pub const KINDS: [&str; 7] = ["系统", "音乐", "时间", "效率", "生活", "主题", "其他"];
 const BIG: usize = 1 << 20;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -26,7 +26,7 @@ pub enum Have { No, Same, Differs }
 #[derive(Clone, Debug, PartialEq)]
 pub struct File { pub name: String, pub sha: String, pub size: usize }
 #[derive(Clone, Debug, PartialEq)]
-pub struct Entry { pub id: String, pub name: String, pub desc: String, pub by: String, /** KINDS 的序号 */ pub kind: usize, pub run: bool, pub files: Vec<File>, pub icon: Option<File>, pub preview: Option<File>, pub have: Have }
+pub struct Entry { pub id: String, pub name: String, pub desc: String, pub by: String, /** KINDS 的序号 */ pub kind: usize, pub run: bool, pub version: String, /** 至少需要的能力版本 */ pub api: u32, /** 声明的权限 */ pub perms: Vec<String>, pub files: Vec<File>, pub icon: Option<File>, pub preview: Option<File>, pub have: Have }
 #[derive(Default)]
 pub struct Shop { pub list: Vec<Entry>, pub loading: bool, pub err: String, pub late: bool, /** 已经下载好的图片（校验值） */ pub pics: Vec<String>, /** 没下载到的（下载源 + 校验值），刷新或换源后再试 */ fail: Vec<String>, pub busy: Option<String>, tag: String, /** 清单开头 top= 指定的推荐插件 */ pub top: String, when: Option<Instant> }
 pub static SHOP: Mutex<Shop> = Mutex::new(Shop { list: vec![], loading: false, err: String::new(), late: false, pics: vec![], fail: vec![], busy: None, tag: String::new(), top: String::new(), when: None });
@@ -40,6 +40,8 @@ fn tmp_dir() -> PathBuf { crate::config::dir().join("plugins-tmp") }
 fn plain(s: &str) -> bool { !s.is_empty() && s.len() <= 64 && !s.starts_with('.') && !s.ends_with('.') && s.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')) }
 
 impl Entry {
+    /// 这个程序太旧，装了也用不了
+    pub fn too_new(&self) -> bool { crate::plugin::above(self.api) }
     /// 名称、说明、作者、分类里包含每一个搜索词；pick：0 全部，1 已安装，之后是各分类
     pub fn fits(&self, pick: usize, find: &str) -> bool {
         let all = format!("{} {} {} {} {} {}", self.name, self.desc, self.by, self.id, KINDS[self.kind], crate::lang::tr(NAMES[self.kind])).to_lowercase();
@@ -54,7 +56,7 @@ fn parse_in(code: &str, s: &str) -> Option<Index> {
     for l in s.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')) {
         if let Some(id) = l.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
             if !plain(id) { return None; }
-            v.push(Entry { id: id.into(), name: id.into(), desc: String::new(), by: String::new(), kind: KINDS.len() - 1, run: false, files: vec![], icon: None, preview: None, have: Have::No });
+            v.push(Entry { id: id.into(), name: id.into(), desc: String::new(), by: String::new(), kind: KINDS.len() - 1, run: false, version: String::new(), api: 0, perms: vec![], files: vec![], icon: None, preview: None, have: Have::No });
             continue;
         }
         let (k, x) = l.split_once('=')?;
@@ -69,6 +71,9 @@ fn parse_in(code: &str, s: &str) -> Option<Index> {
             ("desc", Some(e)) => e.desc = x.into(),
             ("tag", Some(e)) => e.kind = KINDS.iter().position(|t| *t == x).unwrap_or(KINDS.len() - 1),
             ("run", Some(e)) => e.run = x == "1",
+            ("version", Some(e)) => e.version = crate::plugin::ver(x),
+            ("api", Some(e)) => e.api = x.parse().unwrap_or(0),
+            ("permissions", Some(e)) => e.perms = crate::plugin::perms(x),
             // 图片只在商店里显示，不随插件安装
             (k @ ("file" | "icon" | "preview"), Some(e)) => {
                 let p: Vec<_> = x.split('|').collect();
@@ -280,7 +285,7 @@ pub fn install(ui: isize, id: &str, src: usize, own: &str) {
     let (e, tag) = {
         let mut s = SHOP.lock().unwrap();
         if s.busy.is_some() { return; }
-        let Some(e) = s.list.iter().find(|e| e.id == id).cloned() else { return };
+        let Some(e) = s.list.iter().find(|e| e.id == id && !e.too_new()).cloned() else { return };
         (s.busy, s.err) = (Some(id.into()), String::new());
         (e, s.tag.clone())
     };
@@ -329,7 +334,7 @@ mod tests {
         let h = "a".repeat(64);
         let x = parse(&format!("ref=v\n[todo]\nname=待办清单\ndesc=记事\ntag=效率\nfile=plugin.ini|{h}|5\n[b]\nname=B\ntag=没见过\nfile=plugin.ini|{h}|5\n")).unwrap().list;
         let ids = |p, f: &str| x.iter().filter(|e| e.fits(p, f)).map(|e| e.id.as_str()).collect::<Vec<_>>();
-        assert_eq!((ids(0, ""), ids(1, ""), ids(5, ""), ids(7, "")), (vec!["todo", "b"], vec![], vec!["todo"], vec!["b"]));
+        assert_eq!((ids(0, ""), ids(1, ""), ids(5, ""), ids(KINDS.len() + 1, "")), (vec!["todo", "b"], vec![], vec!["todo"], vec!["b"]));
         assert_eq!((ids(0, " TODO 记事 "), ids(0, "效率"), ids(0, "待办 没有")), (vec!["todo"], vec!["todo"], vec![]));
     }
     #[test]
@@ -337,6 +342,13 @@ mod tests {
         let p = |s: &str| parse(&format!("ref=v\n{s}[a]\nname=甲\ntop=a\nfile=plugin.ini|{}|5\n", "a".repeat(64))).map(|x| x.top);
         // 只认清单开头那一行：插件自己写的不算
         assert_eq!((p("top=a\n"), p("")), (Some("a".into()), Some(String::new())));
+    }
+    #[test]
+    fn meta() {
+        let p = |s: &str| parse(&format!("ref=v\n[a]\n{s}file=plugin.ini|{}|5\n", "a".repeat(64))).unwrap().list.remove(0);
+        let (a, b) = (p("version=1.2\napi=9999\npermissions=net,run,x\n"), p(""));
+        assert_eq!((a.version.as_str(), a.too_new(), a.perms.join(",")), ("1.2", true, "net,run".into()));
+        assert!(b.version.is_empty() && !b.too_new() && b.perms.is_empty());
     }
     #[test]
     fn hostile() {
@@ -362,5 +374,8 @@ mod tests {
         let s = &format!("ref=v\n[a]\nname=待办\nname.en=To-do\nname.fr=x\ndesc=记事\ntag=效率\nfile=plugin.ini|{}|5\n", "0".repeat(64));
         let p = |c: &str| { let x = parse_in(c, s).unwrap().list.remove(0); (x.name, x.desc, x.kind) };
         assert_eq!((p("zh"), p("en")), (("待办".into(), "记事".into(), 3), ("To-do".into(), "记事".into(), 3)));
+        // 主题单独一类；不认识的分类归到最后的「其他」
+        let k = |t: &str| KINDS[parse(&s.replace("tag=效率", t)).unwrap().list[0].kind];
+        assert_eq!((k("tag=主题"), k("tag=没有"), KINDS.len()), ("主题", "其他", NAMES.len()));
     }
 }

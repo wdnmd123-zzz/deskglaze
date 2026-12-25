@@ -182,8 +182,10 @@ pub struct Dock {
     pub surf: Surface,
     pub sensor: Surface,
     pub items: Vec<Item>,
-    /// 运行中但按设置不显示的应用（顶栏仍要用到名称）
+    /// 运行中但不显示的应用：设置里关掉了，或者窗口都在别的虚拟桌面上（顶栏、灵动岛仍要用到名称）
     pub others: Vec<Item>,
+    /// 各应用的先后，包括眼下在别的虚拟桌面上的
+    order: Vec<String>,
     /// 鼠标（逻辑坐标）；None 表示不在 Dock 上
     pub mouse: Option<(f32, f32)>,
     last_x: f32,
@@ -208,6 +210,8 @@ pub struct Dock {
     cover: Option<(u64, Option<windows::Win32::Graphics::Direct2D::ID2D1Bitmap>)>,
     /// 不确定进度里来回走的那一段
     pub sweep: tray::Sweep,
+    /// 叠在画好的 Dock 上的角标图
+    spots: Vec<Spot>,
     wheel: Instant,
     last_click: Option<(String, ClickKind, Instant)>,
     /// 有窗口挡在 Dock 的位置上
@@ -220,6 +224,33 @@ const PAD: f32 = 7.0;
 const FOOT: f32 = 9.0;
 const SEP: f32 = 13.0;
 
+/// 自检用：整条重画、只补角标的次数
+#[cfg(feature = "shot")]
+pub static DRAWN: [std::sync::atomic::AtomicUsize; 2] = [const { std::sync::atomic::AtomicUsize::new(0) }; 2];
+#[cfg(feature = "shot")]
+fn drawn(i: usize) { DRAWN[i].fetch_add(1, std::sync::atomic::Ordering::Relaxed); }
+
+/// 一个角标图：哪个窗口的、在 Dock 窗口里的物理像素 (左, 上, 边长)、盖住的原来的像素、画的是第几张。
+/// 应用拿它做动画时每秒换几十张，换图只改这一小块，不重画整条 Dock
+struct Spot { win: isize, at: (i32, i32, i32), under: Vec<u8>, rev: u64 }
+impl Spot {
+    fn new(px: &mut [u8], size: (i32, i32), win: isize, at: (i32, i32, i32), p: &tray::Pic) -> Spot {
+        let under = Self::rows(size, at).flat_map(|r| px[r].to_vec()).collect();
+        lay(px, size, at, p.size, &p.px);
+        Spot { win, at, under, rev: p.rev }
+    }
+    fn turn(&mut self, px: &mut [u8], size: (i32, i32), p: &tray::Pic) {
+        let mut k = 0;
+        for r in Self::rows(size, self.at) { let n = r.len(); px[r].copy_from_slice(&self.under[k..k + n]); k += n; }
+        lay(px, size, self.at, p.size, &p.px);
+        self.rev = p.rev;
+    }
+    /// 露在窗口里的每一行，是像素里的哪一段
+    fn rows((w, h): (i32, i32), (x, y, n): (i32, i32, i32)) -> impl Iterator<Item = std::ops::Range<usize>> {
+        (y.clamp(0, h)..(y + n).clamp(0, h)).map(move |j| ((j * w + x.clamp(0, w)) * 4) as usize..((j * w + (x + n).clamp(0, w)) * 4) as usize)
+    }
+}
+
 impl Dock {
     pub fn new(g: &Gfx, scale: f32) -> windows::core::Result<Dock> {
         let surf = Surface::new(g, SURF_CLASS, false, scale)?;
@@ -228,8 +259,9 @@ impl Dock {
             for m in [WM_DROPFILES, 0x49] { let _ = ChangeWindowMessageFilterEx(surf.hwnd, m, MSGFLT_ALLOW, None); }
         }
         Ok(Dock {
+            order: vec![],
             surf, sensor: Surface::bare(SURF_CLASS, false, scale)?, items: vec![], others: vec![], mouse: None, last_x: 0.0, amp: 0.0, hide: 0.0, dirty: true,
-            bounce: HashMap::new(), drag: None, carry: None, rects: vec![], plate: R::default(), last: Instant::now(), bin_full: false, icon: 48.0, gap: 6.0, armed: false, hover_mute: None, cover: None, sweep: Default::default(), wheel: Instant::now(), last_click: None, blocked: false, pos: 0,
+            bounce: HashMap::new(), drag: None, carry: None, rects: vec![], plate: R::default(), last: Instant::now(), bin_full: false, icon: 48.0, gap: 6.0, armed: false, hover_mute: None, cover: None, sweep: Default::default(), spots: vec![], wheel: Instant::now(), last_click: None, blocked: false, pos: 0,
         })
     }
     fn plate_h(c: &Opts) -> f32 { c.icon + PAD + FOOT + c.dock_h }
@@ -334,6 +366,29 @@ pub fn unread(t: &str) -> Option<String> {
     (!n.is_empty() && n.len() < 5 && n != "0" && (rest.starts_with(')') || rest.starts_with('）'))).then(|| if plus || n.len() > 2 { "99+".into() } else { n })
 }
 
+/// `ITaskbarList3::SetOverlayIcon` 叠加图标是否应视为未读红点：
+/// 主流桌面浏览器会用叠加图标贴多账号/配置文件头像而非未读通知（已安装的 Chromium PWA 含 `._crx_` 除外）
+pub fn overlay_is_badge(exe: &str, aumid: &str) -> bool {
+    let name = exe.rsplit(['\\', '/']).next().unwrap_or("");
+    const BROWSERS: &[&str] = &[
+        "chrome.exe", "msedge.exe", "brave.exe", "firefox.exe", "vivaldi.exe", "opera.exe",
+        "chromium.exe", "arc.exe", "zen.exe", "floorp.exe", "waterfox.exe", "librewolf.exe",
+        "centbrowser.exe", "360chrome.exe", "360chromex.exe", "360se.exe", "qqbrowser.exe",
+        "sogouexplorer.exe", "quark.exe", "ucbrowser.exe", "thorium.exe", "helium.exe",
+        "yandex.exe",
+    ];
+    if !BROWSERS.iter().any(|b| name.eq_ignore_ascii_case(b)) { return true; }
+    aumid.as_bytes().windows(6).any(|w| w.eq_ignore_ascii_case(b"._crx_"))
+}
+
+/// 各应用的先后。now 是刚才列着的，可能拖动过，照它的来；其余的在别的虚拟桌面上，留在原来的位置，切回去时不会乱
+fn keep_order(was: &[String], now: &[&str]) -> Vec<String> {
+    let mut next = now.iter().copied();
+    let mut v: Vec<&str> = was.iter().filter_map(|k| if now.contains(&k.as_str()) { next.next() } else { Some(k) }).collect();
+    v.extend(next);
+    v.into_iter().map(String::from).collect()
+}
+
 impl App {
     /// 固定项 + 运行中的窗口 → Dock 条目
     pub fn sync_dock(&mut self) {
@@ -341,9 +396,9 @@ impl App {
         if self.cfg.show_bin { tasks::bin_async(self.ctl); }
         let tray_live = tray::live_entries();
         self.each(|a| a.sync_one(&tray_live));
-        // 释放已关闭应用的图标；各屏的 Dock 共用一份缓存，都用不到的才释放
-        let live: Vec<String> = self.rest.iter().map(|v| &v.dock).chain([&self.dock]).flat_map(|d| d.items.iter().map(|i| i.icon_key().into_owned())).collect();
-        let store = self.on_pop(|a| a.panel_id().is_some()) || self.home(|a| a.prefs_mut().is_some_and(|p| p.page.as_deref() == Some(crate::store::PAGE)));
+        // 释放已关闭应用的图标；各屏的 Dock 共用一份缓存，都用不到的才释放。在别的虚拟桌面上的留着，切过去时不用重新读
+        let live: Vec<String> = self.rest.iter().map(|v| &v.dock).chain([&self.dock]).flat_map(|d| d.items.iter().chain(&d.others).map(|i| i.icon_key().into_owned())).collect();
+        let store = self.on_pop(|a| a.panel_id().is_some()) || self.home(|a| a.prefs_mut().is_some_and(|p| p.page.as_deref() == Some(crate::store::PAGE) || p.tab == crate::settings::PLUG));
         self.icons.retain(|k| k.starts_with("bin:") || store && k.starts_with(crate::app::PIC) || live.iter().any(|l| l == k));
     }
     /// 托盘图标增减时只同步固定项的后台托盘态，避免闪烁/提示更新引起整栏重排
@@ -373,6 +428,7 @@ impl App {
     }
     fn sync_one(&mut self, tray_live: &[(String, String)]) {
         let mut old = std::mem::take(&mut self.dock.items);
+        let mut order = keep_order(&self.dock.order, &old.iter().filter(|i| i.k == K::App).map(|i| i.key.as_str()).collect::<Vec<_>>());
         old.append(&mut self.dock.others);
         let mk = |k, name: &str, key: &str| Item { k, key: key.into(), name: name.into(), target: String::new(), args: String::new(), icon: String::new(), pinned: true, wins: vec![], exe: String::new(), aumid: String::new(), tray: false };
         let mut v = vec![];
@@ -381,17 +437,20 @@ impl App {
             let key = old.iter().find(|i| i.k == K::App && i.target == p.target && i.args == p.args).map(|i| i.key.clone()).unwrap_or_else(|| tasks::pin_key(&p.target, &p.args));
             v.push(Item { target: p.target.clone(), args: p.args.clone(), icon: p.icon.clone(), ..mk(K::App, &p.name, &key) });
         }
-        let mut running = vec![];
-        for w in self.wins.iter().filter(|w| self.lists(w)) {
-            let hit = v.iter_mut().chain(running.iter_mut()).find(|i: &&mut Item| i.k == K::App && i.key == w.key);
+        let (mut running, mut others) = (vec![], vec![]);
+        // 别的虚拟桌面上的放到最后看：这边一个窗口都没有的应用才归到 others
+        let (away, here): (Vec<_>, Vec<_>) = self.wins.iter().filter(|w| w.away || self.lists(w)).partition(|w| w.away);
+        for w in here.into_iter().chain(away) {
+            let hit = v.iter_mut().chain(&mut running).chain(&mut others).find(|i: &&mut Item| i.k == K::App && i.key == w.key);
             match hit {
+                Some(_) if w.away => {}
                 Some(i) => { i.wins.push(w.hwnd); if i.exe.is_empty() { i.exe = w.exe.clone(); i.aumid = w.aumid.clone(); } }
                 None => {
                     let target = if !w.open.0.is_empty() { w.open.0.clone() } else if w.key.contains('|') { w.exe.clone() } else if w.aumid.contains('!') { format!("shell:AppsFolder\\{}", w.aumid) } else { w.exe.clone() };
                     let name = old.iter().find(|i| i.key == w.key).map(|i| i.name.clone())
                         .or_else(|| if w.key.contains('|') { Some(w.title.clone()) } else { tasks::display_name(&target) })
                         .filter(|s| !s.is_empty()).unwrap_or_else(|| w.title.clone());
-                    running.push(Item { k: K::App, key: w.key.clone(), name, target, args: w.open.1.clone(), icon: String::new(), pinned: false, wins: vec![w.hwnd], exe: w.exe.clone(), aumid: w.aumid.clone(), tray: false });
+                    (if w.away { &mut others } else { &mut running }).push(Item { k: K::App, key: w.key.clone(), name, target, args: w.open.1.clone(), icon: String::new(), pinned: false, wins: vec![w.hwnd], exe: w.exe.clone(), aumid: w.aumid.clone(), tray: false });
                 }
             }
         }
@@ -406,10 +465,14 @@ impl App {
             }
         }
         // 新出现的应用排在后面，已有的保持顺序
-        running.sort_by_key(|r| old.iter().position(|o| o.key == r.key).unwrap_or(usize::MAX));
+        running.sort_by_key(|r| order.iter().position(|k| *k == r.key).unwrap_or(usize::MAX));
+        let all = || v.iter().chain(&running).chain(&others).filter(|i| i.k == K::App).map(|i| &i.key);
+        order.retain(|k| all().any(|a| a == k));
+        for k in all() { if !order.contains(k) { order.push(k.clone()); } }
+        self.dock.order = order;
         for r in v.iter().chain(running.iter()) { if (!r.wins.is_empty() || r.tray) && old.iter().any(|o| o.key == r.key && o.wins.is_empty() && !o.tray) { self.dock.bounce.remove(&r.key); } }
         // 任务栏按窗口列出时，每个窗口都要有归属
-        if !self.cfg.show_running && !(self.cfg.listing() && self.cfg.has("tasks")) { self.dock.others = std::mem::take(&mut running); }
+        if !self.cfg.show_running && !(self.cfg.listing() && self.cfg.has("tasks")) { others.append(&mut running); }
         if !running.is_empty() { if !v.is_empty() { v.push(mk(K::Sep, "", "#sep1")); } v.extend(running); }
         // 设置窗口打开或最小化时占一个位置，点它还原
         if !self.away() && self.prefs_mut().is_some() { v.push(mk(K::Prefs, t!("dock.settings"), "#prefs")); }
@@ -421,13 +484,13 @@ impl App {
             v.push(mk(K::Bin, t!("dock.bin"), "#bin"));
         }
         // 单独设过图标的；其次是图标文件夹里同名的图片
-        for i in v.iter_mut().filter(|i| i.k == K::App && i.icon.is_empty()) {
+        for i in v.iter_mut().chain(&mut others).filter(|i| i.k == K::App && i.icon.is_empty()) {
             let exe = if i.exe.is_empty() { &i.target } else { &i.exe };
             let stem = std::path::Path::new(exe).file_stem().map(|s| s.to_string_lossy().to_lowercase()).unwrap_or_default();
             if let Some(f) = self.cfg.image(&i.key).or_else(|| self.cfg.image(&i.target)).or_else(|| self.pack.get(&i.name.to_lowercase()).or_else(|| self.pack.get(&stem)).map(String::as_str)) { i.icon = f.into(); }
         }
         if self.cfg.apps_end && v.first().is_some_and(|i| i.k == K::Apps) { let a = v.remove(0); if v.first().is_some_and(|i| i.k == K::Sep) { v.remove(0); } v.push(a); }
-        self.dock.items = v;
+        (self.dock.items, self.dock.others) = (v, others);
         self.layout_dock();
     }
 
@@ -489,6 +552,7 @@ impl App {
         // 不显示时没有东西可滑，留着会一直以为还在动
         if self.full || !self.cfg.dock_on() { self.dock.carry = None; }
         if self.full || !self.cfg.dock_on() { self.dock.sweep.set(vec![], (0, 0), 1.0); }
+        self.dock.spots.clear();
         if self.full { return; }
         if !self.cfg.dock_on() {
             for s in [&self.dock.surf, &self.dock.sensor] { if s.shown.get() { s.show(false); } }
@@ -571,6 +635,7 @@ impl App {
         }
         let menu_open = self.pop.is_some();
         let tk = tray::TASKS.lock().unwrap().clone();
+        let pics = if c.badges { tray::PICS.lock().unwrap().clone() } else { HashMap::new() };
         let icon_px = ((c.icon * if c.magnify { c.mag_scale } else { 1.0 }) * self.max_scale()).ceil().max(64.0) as i32;
         let imgs: Vec<_> = self.dock.items.iter().map(|i| match i.k {
             K::App => self.icons.get(&i.icon_key(), if i.icon.is_empty() { &i.target } else { &i.icon }, i.wins.first().copied().unwrap_or(0), icon_px),
@@ -588,10 +653,12 @@ impl App {
         let Dock { surf, items, bounce, drag, cover, .. } = &mut self.dock;
         let (wins, flash, fg_win) = (&self.wins, &self.flash, self.fg);
         // 正在滑动、拖动时反正每帧都重画，直接画在 Dock 上
-        let apart = self.busy && slide == 0.0 && held.is_none() && drag.as_ref().is_none_or(|d| !d.on);
-        let mut runs = vec![];
-        surf.draw(&self.g, |g| {
-            if slide > h { return; }
+        let still = slide == 0.0 && held.is_none() && drag.as_ref().is_none_or(|d| !d.on);
+        let apart = self.busy && still;
+        let (mut runs, mut spots) = (vec![], vec![]);
+        surf.draw_then(&self.g, 255, None, |g| {
+            let mut tags = vec![];
+            if slide > h { return tags; }
             // 只留了壁纸底部的像素，两侧的 Dock 不做壁纸折射
             if pos == 0 { g.origin.set(Some((ox, oy, s))); }
             g.plate(out(plate), rad, (c.style, c.alpha));
@@ -642,9 +709,20 @@ impl App {
                     if p.state == 1 && apart { runs.push(R::new(b.x + 1.0, b.y + 1.0, b.w - 2.0, 3.0)); }
                     else { g.fill(R::new(b.x + 1.0 + (b.w - 2.0) * at, b.y + 1.0, (b.w - 2.0) * f, 3.0), 1.5, col); }
                 }
-                // 角标：标题未读数 > 应用设置的叠加图标 / 请求注意
+                // 应用给的角标图：和系统任务栏一样叠在右下角，有进度条时放在它上面
+                let own = it.wins.iter().find_map(|h| tk.get(h).filter(|t| t.pic != 0).and_then(|_| pics.get(h)).map(|q| (*h, q)));
+                if let Some((hw, q)) = own {
+                    let n = r.h * 0.44;
+                    let b = R::new(r.x + r.w - n * 0.9, r.y + r.h * if p.is_some() { 0.78 } else { 1.04 } - n, n, n);
+                    if still { tags.push((hw, q.clone(), b)); } else if let Some(k) = g.bitmap(q.size, &q.px) { g.image(&k, b, op); }
+                }
+                // 角标：标题未读数 > 应用设置的叠加图标（没有图可画时；浏览器的是账号头像，不算）/ 请求注意
                 let n = it.wins.iter().filter_map(|h| wins.iter().find(|w| w.hwnd == *h)).find_map(|w| unread(&w.title));
-                let dot = it.wins.iter().any(|h| flash.contains(h) || tk.get(h).is_some_and(|t| t.overlay)) || crate::notify::waiting(&it.exe);
+                let badge = |h: &isize| tk.get(h).is_some_and(|t| t.overlay) && {
+                    let (exe, aumid) = wins.iter().find(|w| w.hwnd == *h).map_or((&it.exe, &it.aumid), |w| (&w.exe, &w.aumid));
+                    overlay_is_badge(exe, aumid)
+                };
+                let dot = it.wins.iter().any(|h| flash.contains(h) || own.is_none() && badge(h)) || crate::notify::waiting(&it.exe);
                 if n.is_some() || dot {
                     let bh = (r.h * 0.34).clamp(13.0, 22.0);
                     let t = n.unwrap_or_default();
@@ -675,9 +753,26 @@ impl App {
                 g.stroke(b.inset(0.5), q, if g.dark { rgba(0xFFFFFF, 0.20) } else { rgba(0, 0.10) }, 0.8);
                 g.text(&t, R::new(b.x + 11.0, b.y, tw + 1.0, b.h), 13.0, false, Al::L, g.fg());
             }
-        });
+            #[cfg(feature = "shot")]
+            drawn(0);
+            tags
+        }, |tags, px, size| spots = tags.into_iter().map(|(hw, q, r)| Spot::new(px, size, hw, ((r.x * s).round() as i32, (r.y * s).round() as i32, (r.w * s).round() as i32), &q)).collect());
+        self.dock.spots = spots;
         let from = (self.dock.surf.x, self.dock.surf.y);
         self.dock.sweep.set(runs, from, s);
+    }
+    /// 角标的动画换了一帧：只改它那一小块。马上要整条重画的、没在显示的不用管
+    pub fn dock_badges(&mut self) {
+        let Dock { surf, spots, dirty, .. } = &mut self.dock;
+        if spots.is_empty() || *dirty || !surf.shown.get() { return; }
+        let pics = tray::PICS.lock().unwrap().clone();
+        for p in spots {
+            let Some(q) = pics.get(&p.win).filter(|q| q.rev != p.rev) else { continue };
+            let (x, y, n) = p.at;
+            surf.patch(RECT { left: x, top: y, right: x + n, bottom: y + n }, |px, size| p.turn(px, size, q));
+            #[cfg(feature = "shot")]
+            drawn(1);
+        }
     }
 
     // ---------- 交互 ----------
@@ -807,6 +902,7 @@ impl App {
         }
         // 按下时面板就会收起；记住它属于谁，松开时不要又打开
         self.pressed = match &self.pop { Some(Popup { kind: Kind::Apps, .. }) => "#apps".into(), Some(Popup { kind: Kind::Menu(_) | Kind::Monitor | Kind::Panel(_), .. }) => self.pop_from.clone(), _ => String::new() };
+        if i.is_some() && self.pop.is_some() { self.take_front(); }
         if !matches!(self.pop, Some(Popup { kind: Kind::Preview(_), .. })) || b == 1 { self.close_pop(); }
         if b == 0 {
             if let Some(i) = i {
@@ -865,7 +961,7 @@ impl App {
         let it = self.dock.items[i].clone();
         match self.cfg.middle {
             _ if it.k != K::App => {}
-            0 => self.start_app(&it),
+            0 => { self.step_out(); self.start_app(&it); }
             1 => if let Some(h) = self.mru.iter().find(|h| it.wins.contains(h)).or(it.wins.first()) { self.win_close(*h) },
             _ => {}
         }
@@ -935,6 +1031,7 @@ impl App {
                 self.pop_from = it.key;
             }
             K::App => {
+                self.step_out();
                 self.close_pop();
                 let shift = unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0;
                 let tray_hit = (it.wins.is_empty() && !self.wins.iter().any(|w| w.key == it.key))
@@ -1112,6 +1209,23 @@ mod tests {
         assert!(!meets(r(0, 800, 908, 1600), d) && !meets(r(1000, 100, 1400, 1501), d));
     }
     #[test]
+    fn badge_leaves_no_trace() {
+        // 底下是每个像素都不同的画面，一处角标在中间，一处有一半伸出窗口
+        let size = (40, 30);
+        let back: Vec<u8> = (0..40 * 30).flat_map(|i: i32| [i as u8, (i * 3) as u8, (i * 7) as u8, 255]).collect();
+        let pic = |size: u32, c: [u8; 4]| tray::Pic { rev: c[3] as u64 + 1, size, px: c.repeat((size * size) as usize), at: Instant::now() };
+        for at in [(8, 6, 21), (30, 20, 21), (-5, -4, 13), (60, 60, 9)] {
+            let mut px = back.clone();
+            let mut p = Spot::new(&mut px, size, 1, at, &pic(16, [0, 0, 200, 255]));
+            assert_eq!(px == back, at.0 == 60);
+            // 换了好几张，再换成全透明的：和没画过一样
+            for c in [[0, 90, 0, 90], [9, 9, 9, 255]] { p.turn(&mut px, size, &pic(32, c)); }
+            let q = pic(16, [0; 4]);
+            p.turn(&mut px, size, &q);
+            assert!(px == back && p.rev == q.rev, "{at:?}");
+        }
+    }
+    #[test]
     fn magnify_keeps_point_under_mouse() {
         let s = [54.0; 8];
         for mx in [0.0, 27.0, 100.0, 216.0, 431.0] {
@@ -1129,11 +1243,41 @@ mod tests {
         assert!(k.iter().all(|k| *k == 1.0) && off.abs() < 0.001);
     }
     #[test]
+    fn order_across_desktops() {
+        let s = |v: &[&str]| v.iter().map(|k| k.to_string()).collect::<Vec<_>>();
+        let was = s(&["a", "x", "c"]);
+        // 另一个桌面上只有 x：别的留在原位，切回来还是原来的先后
+        assert_eq!(keep_order(&was, &["x"]), was);
+        assert_eq!(keep_order(&was, &[]), was);
+        // 都列着时照拖动后的来
+        assert_eq!(keep_order(&was, &["c", "a", "x"]), s(&["c", "a", "x"]));
+        // 只在看得见的几个之间拖动：看不见的位置不变
+        assert_eq!(keep_order(&s(&["a", "x", "c", "y"]), &["y", "x"]), s(&["a", "y", "c", "x"]));
+        // 新出现的排在后面；两个固定项指向同一个程序时也不丢
+        assert_eq!(keep_order(&was, &["x", "n"]), s(&["a", "x", "c", "n"]));
+        assert_eq!(keep_order(&s(&["p", "a"]), &["p", "p", "a"]), s(&["p", "p", "a"]));
+    }
+    #[test]
     fn titles() {
         assert_eq!(unread("(12) 收件箱").as_deref(), Some("12"));
         assert_eq!(unread("(99+) Chat").as_deref(), Some("99+"));
         assert_eq!(unread("(草稿) a"), None);
         assert_eq!(unread("报告 (2)"), None);
+    }
+    #[test]
+    fn overlay_badge_skips_browser_profiles() {
+        // 浏览器普通窗口的 SetOverlayIcon 是账号/配置文件头像，不误画成未读红点
+        assert!(!overlay_is_badge(r"C:\Program Files\Google\Chrome\Application\chrome.exe", "Chrome"));
+        assert!(!overlay_is_badge(r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe", "MSEdge.UserData.Profile1"));
+        assert!(!overlay_is_badge(r"C:\Program Files\Mozilla Firefox\firefox.exe", ""));
+        assert!(!overlay_is_badge("Brave.EXE", ""));
+        // 通过浏览器安装的 PWA（AUMID 含 ._crx_）仍保留 setAppBadge 红点
+        assert!(overlay_is_badge(r"C:\Program Files\Google\Chrome\Application\chrome.exe", "Chrome._crx_hnpfjngllnobngcgfapefoaidbinmjnm"));
+        assert!(overlay_is_badge(r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe", "MSEdge._CRX_abcdef"));
+        // 聊天/办公等常规应用继续保留叠加角标红点
+        assert!(overlay_is_badge(r"C:\Users\demo\AppData\Local\Discord\Discord.exe", ""));
+        assert!(overlay_is_badge(r"C:\Program Files\Tencent\WeChat\WeChat.exe", ""));
+        assert!(overlay_is_badge("", ""));
     }
     #[test]
     fn dock_click_tray_and_double_click_guard() {

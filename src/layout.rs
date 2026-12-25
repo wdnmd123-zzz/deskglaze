@@ -78,12 +78,12 @@ impl Layout {
         g.clip(Some(R::new(b.x, y, b.w, h)));
         g.fill(b, 10.0, plate);
         g.clip(None);
-        let z = |k: &Vec<u8>| k.iter().map(|m| match MODS[*m as usize].0 { "tasks" => 5.0 * if c.task_names { 14.0 } else { h * 0.78 }, "start" => h * 0.9, "clock" => 13.0, "app" | "menu" => 11.0, _ => 5.0 }).sum::<f32>();
+        let z = |k: &Vec<u8>| k.iter().map(|m| match crate::config::mod_id(*m) { "tasks" => 5.0 * if c.task_names { 14.0 } else { h * 0.78 }, "start" => h * 0.9, "clock" => 13.0, "app" | "menu" => 11.0, _ => 5.0 }).sum::<f32>();
         for (k, v) in c.zones.iter().enumerate() {
             let mut x = match k { 0 => b.x + 7.0, 1 => b.x + (b.w - z(v)) / 2.0, _ => b.x + b.w - z(v) - 6.0 };
             for m in v {
                 let mid = y + h / 2.0;
-                match MODS[*m as usize].0 {
+                match crate::config::mod_id(*m) {
                     "tasks" => for t in 0..5 {
                         let (w, q) = (if c.task_names { 14.0 } else { h * 0.78 }, h * 0.52);
                         g.fill(R::new(x + 1.0, mid - q / 2.0, q, q), q * 0.25, rgba(COL[t], 1.0));

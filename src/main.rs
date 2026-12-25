@@ -5,8 +5,10 @@
 mod lang;
 mod admin;
 mod app;
+mod autostart;
 mod bar;
 mod beat;
+mod canvas;
 mod center;
 mod config;
 mod desk;
@@ -16,7 +18,9 @@ mod fx;
 mod gfx;
 mod glide;
 mod helper;
+mod hot;
 mod island;
+mod jshost;
 mod jump;
 mod launcher;
 mod layout;
@@ -28,7 +32,10 @@ mod monitor;
 mod panel;
 mod notify;
 mod pinyin;
+mod live;
+mod plog;
 mod plugin;
+mod seek;
 mod popup;
 mod settings;
 #[cfg(feature = "shot")]
@@ -87,13 +94,19 @@ pub const NOTE_LENS: usize = 17;
 pub const NOTE_CLIP: usize = 18;
 pub const NOTE_MON: usize = 19;
 pub const NOTE_BORN: usize = 20;
+/// 在系统代管的标题栏按钮上按下了鼠标（见 fx.rs）
+pub const NOTE_PRESS: usize = 28;
 pub const NOTE_STORE: usize = 21;
 pub const NOTE_PICS: usize = 22;
 pub const NOTE_GLASS: usize = 23;
 pub const NOTE_WIFI: usize = 24;
 pub const NOTE_BIN: usize = 25;
 pub const NOTE_NICS: usize = 26;
+/// 角标的动画换了一帧
+pub const NOTE_BADGE: usize = 27;
 pub const NOTE_UPDATE: usize = 40;
+/// 插件文件变了，见 hot.rs
+pub const NOTE_HOT: usize = 41;
 pub const GLASS_CLASS: PCWSTR = w!("DeskGlazeGlass");
 pub const SURF_CLASS: PCWSTR = w!("DeskGlazeSurface");
 pub const CTL_CLASS: PCWSTR = w!("DeskGlazeCtl");
@@ -202,6 +215,7 @@ unsafe extern "system" fn ctl_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
         WM_TIMER => emit(Ev::Timer(wp.0)),
         WM_HOTKEY => emit(Ev::Hotkey(wp.0)),
         WM_NOTE if wp.0 == NOTE_BORN => emit(Ev::Born(lp.0)),
+        WM_NOTE if wp.0 == NOTE_PRESS => emit(Ev::Press(lp.0)),
         WM_NOTE => emit(Ev::Note(wp.0)),
         // 一次删很多文件会连着来，停下来再查
         WM_BIN => { SetTimer(Some(h), app::T_BIN, 200, None); }
@@ -289,6 +303,7 @@ fn main() {
     if let Some(c) = args.first().and_then(|a| admin::entry(a)) { std::process::exit(c); }
     std::panic::set_hook(Box::new(|i| config::log(&format!("崩溃: {i}"))));
     match args.first().map(|s| s.as_str()) {
+        Some("--plugin-host") => { jshost::main(); return; }
         Some("--watchdog") => { if let Some(p) = args.get(1).and_then(|p| p.parse().ok()) { taskbar::watchdog(p); } return; }
         Some("--apps") => { unsafe { let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED); } helper::child(app::APP_ICON, args.get(1).is_some_and(|a| a == "1")); return; }
         Some("--after-update") => { lang::set(config::Config::pick_lang()); update::finish(&args[1..]); return; }
@@ -316,6 +331,7 @@ fn main() {
         let _m = CreateMutexW(None, true, w!("Local\\DeskGlaze"));
         if GetLastError() == ERROR_ALREADY_EXISTS { return; }
         if !migrate::run() { return; }
+        if args.first().is_some_and(|a| a == autostart::ARG) { autostart::wait_shell(); }
         config::log(&format!("启动 {}", feedback::versions()));
         if let Err(e) = run() {
             config::log(&format!("启动失败: {e}"));

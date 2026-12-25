@@ -35,7 +35,7 @@ https://github.com/user-attachments/assets/f132726a-ed70-4f90-89b3-f9efb504036b
 
 | | |
 | :---: | --- |
-| 🪶 **Small** | Rust and plain Win32. A single exe of about 1 MB, no installer |
+| 🪶 **Small** | Rust and plain Win32. A single exe under 4 MB, no installer |
 | 🫧 **Glassy** | Liquid glass, frosted glass, transparent or solid, with 15 built-in styles and 12 layouts |
 | 🖥️ **Multi-monitor** | Every screen gets its own top bar and Dock, each with its own switch. Runs on x64 and ARM64 |
 | 🧩 **Extensible** | A plugin is just a folder with a `plugin.ini`, installed online with one click |
@@ -43,16 +43,17 @@ https://github.com/user-attachments/assets/f132726a-ed70-4f90-89b3-f9efb504036b
 
 ## ✨ Features
 
-- 🚢 **Dock**: magnification, running indicators, window previews, task progress and badges, recent files (jump lists), context menus, drag to reorder, drag in to pin, drag up to remove, drop files on an icon to open them, Recycle Bin; auto-hide always, only when a window is maximized or full screen, or only when a window covers the Dock
+- 🚢 **Dock**: magnification, running indicators, window previews, task progress and badges (optionally each app's own badge icon, animation included), recent files (jump lists), context menus, drag to reorder, drag in to pin, drag up to remove, drop files on an icon to open them, Recycle Bin; auto-hide always, only when a window is maximized or full screen, or only when a window covers the Dock
 - 🎨 **Styles**: 4 materials and 15 presets; 12 color schemes (Nord, Catppuccin, Dracula, Gruvbox, Tokyo Night, Rosé Pine and more), each with a light and a dark version; light, dark, follow system or automatic at night; accent color, optionally taken from the wallpaper; monochrome, tinted or soft icons; running indicator style, borders, shadows and font; three slots for saving a complete setup
 - 💧 **Real liquid glass** (optional, off by default): the GPU refracts whatever is behind the glass in real time, with bent edges and slight color fringing; nothing is redrawn while the picture is unchanged
 - 🧭 **Layout presets**: macOS, Windows 11 / 10, classic taskbar, Ubuntu, GNOME, ChromeOS, elementary, Linux Mint, right-hand Dock, touch and compact. Switch with one click and go back any time
 - 🔍 **App panel**: Frequent / All / Alphabet / Category tabs, plus your own groups for files, folders and apps, search with full pinyin or initials, seven views (grid, list, full screen, start menu, split, compact list, spotlight search); icons can zoom, rise, bounce or just highlight on hover; lists apps only, without uninstallers, documents or URLs
 - 🪄 **Window animations**: genie effect when opening, closing, minimizing and restoring (on by default), and wobbly windows while dragging (off by default)
-- 📏 **Top bar**: sits at the top, or at the bottom as a taskbar; start button, task icons, menus for the current app, tray icons, input method, battery, network, volume, clock (click it for a calendar with lunar dates and festivals, which can be turned off), virtual desktops; each tray icon can stay visible or go into the overflow, even when several belong to the same program (such as two WeChat accounts), with optional dragging in settings to reorder or move between the bar and overflow; the current user's picture and name can be shown at the top left (off by default); drag task icons and window buttons to reorder them; modules can be grouped into pills; it can hide while a window is maximized or full screen
+- 📏 **Top bar**: sits at the top, or at the bottom as a taskbar; start button, task icons, menus for the current app, tray icons, input method (with each one's own icon), battery, network, volume, clock (click it for a calendar with lunar dates and festivals, which can be turned off), virtual desktops; each tray icon can stay visible or go into the overflow, even when several belong to the same program (such as two WeChat accounts), with optional dragging in settings to reorder or move between the bar and overflow; the current user's picture and name can be shown at the top left (off by default); drag task icons and window buttons to reorder them; modules can be grouped into pills; it can hide while a window is maximized or full screen
 - 📊 **Resource monitor**: CPU (including every core), memory, GPU, network, disks, battery and the busiest apps; open it from the control center or the `sysmon` plugin. Nothing is sampled while it is closed
-- ⬇️ **Online updates**: asks GitHub for a new version once a day and tells you; nothing is downloaded or installed until you click. Falls back to mirrors when GitHub is unreachable, checks the SHA-256, and restores the old version if the new one does not start. Turn it off in Settings → System → 更新 (Updates)
+- ⬇️ **Online updates**: asks GitHub for a new version every hour and reminds you at most once a day per version; nothing is downloaded or installed until you click. Falls back to mirrors when GitHub is unreachable, checks the SHA-256, and restores the old version if the new one does not start. Turn it off in Settings → System → 更新 (Updates)
 - 🖥️ **Multiple monitors**: every screen gets its own top bar and Dock, each with its own switch; a Dock lists only the windows on its screen by default; scaling, wallpaper and full screen are handled per screen. See Settings → System → Displays
+- 🗂️ **Virtual desktops**: the Dock and task icons list windows from every virtual desktop by default. Settings → Dock → What to show (Settings → Top bar when the Dock is off) can limit them to the current desktop (plus any window that is flashing for attention), like the system taskbar
 - 🖱️ **Hot corners**: rest the mouse in a screen corner to open the app panel, control center, notification center or task view, show the desktop, lock the screen and more (off by default)
 - 🎛️ **Control center**: Wi-Fi, Bluetooth, dark mode, brightness, volume and output device, media controls, battery details, resource use and more: 30 modules, with your choice of which to show and in what order. Click the Wi-Fi icon to turn it on or off, or the rest of the tile to pick a network and enter its password; it only scans while that panel is open
 - 🏝️ **Dynamic island**: provided by a plugin (install it from Settings → Plugins → Get plugins); shows several activities at once: music and lyrics (bars follow the actual sound, and the progress bar can be dragged), timers, stopwatch, download progress, microphone and camera use; when idle, two slots show the time, date, weather, CPU, memory or battery; it blends into the top bar when the bar has a background; or keep only a thin line at the top edge that expands when the pointer comes near; it also expands on hover when idle, with timers, recently copied text (kept in memory only) and a file shelf; plus alerts for volume, charging, low battery, headphones, network, Caps Lock and do not disturb, each with its own switch
@@ -68,7 +69,7 @@ https://github.com/user-attachments/assets/f132726a-ed70-4f90-89b3-f9efb504036b
 | ⏹️ Quit and restore the taskbar | Leftmost top bar icon → Quit and restore the taskbar |
 | 🛟 **Emergency restore** | Double-click `恢复系统任务栏.cmd` (keep it next to the exe), or run `deskglaze.exe --restore` |
 | 🛡️ Control administrator windows | On by default, with one UAC prompt at first launch. Choosing No turns it off; turn it back on in Settings → System |
-| 🔁 Start at login | Turn on “Start when I sign in” in Settings → System (off by default) |
+| 🔁 Start at login | Turn on “Start when I sign in” in Settings → System (off by default); uses a scheduled task, so it does not queue behind other startup apps |
 
 Download `DeskGlaze-…-x64.zip` (`arm64` for PCs with an ARM processor) from [Releases](https://github.com/perfree/deskglaze/releases/latest) and **extract the whole folder** before running it. The program is not code-signed, so Windows may warn on first launch; choose More info → Run anyway. You can also [build it yourself](#-building).
 
@@ -89,6 +90,8 @@ The program itself ships without plugins. The dynamic island, weather, lunar cal
 Plugins can also have their own panels: a script prints a few lines describing titles, lists, charts, buttons and a text box, and the app lays them out in the current theme.
 
 Plugins can also show up in the dynamic island while something is going on, such as a running pomodoro timer. Expand it to use the buttons right there; you choose which plugins may appear and which comes first. This needs the “Dynamic island” plugin turned on.
+
+For more, write a JS plugin. The engine is built in, clicks respond instantly, and a plugin can use the network, store data, sit anywhere on the top bar, replace built-in modules, join the control center and add results to app search. Panels have switches, sliders, columns and a free-form canvas. A few look options make a theme that is undone when turned off. Files reload as you save. See [JS plugins and themes](https://github.com/perfree/deskglaze-plugins/blob/main/docs/js.md) (in Chinese) and the [examples](examples/plugins).
 
 📖 See the [plugin guide](https://github.com/perfree/deskglaze-plugins/blob/main/docs/writing.md) (in Chinese) for the full format. Pull requests with your own plugins are welcome in the [plugin repository](https://github.com/perfree/deskglaze-plugins).
 

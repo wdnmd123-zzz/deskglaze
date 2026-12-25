@@ -48,6 +48,13 @@ pub fn explorer_tray() -> Option<HWND> {
     find(w!("Shell_TrayWnd")).first().copied()
 }
 
+/// 任务栏能处理消息了（刚登录时 Explorer 还在启动）；shown：还要求已经显示出来
+pub fn ready(shown: bool) -> bool {
+    explorer_tray().is_some_and(|h| unsafe {
+        (!shown || IsWindowVisible(h).as_bool()) && SendMessageTimeoutW(h, WM_NULL, WPARAM(0), LPARAM(0), SMTO_ABORTIFHUNG, 500, None).0 != 0
+    })
+}
+
 fn bars() -> Vec<HWND> {
     let mut v = find(w!("Shell_TrayWnd"));
     v.extend(find(w!("Shell_SecondaryTrayWnd")));

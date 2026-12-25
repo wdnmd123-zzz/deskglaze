@@ -9,7 +9,7 @@ use crate::gfx::Gfx;
 use crate::popup::Popup;
 use crate::taskbar::AppBar;
 use crate::*;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::UI::HiDpi::*;
 
@@ -101,6 +101,30 @@ pub fn mine(w: isize, me: isize, listers: &[isize]) -> bool { if listers.contain
 /// 窗口是否铺满整块屏（包含我们占用的区域）
 pub fn covers(r: RECT, s: RECT, zoomed: bool) -> bool { r == s || !zoomed && r.left <= s.left && r.top <= s.top && r.right >= s.right && r.bottom >= s.bottom }
 
+/// 开始菜单、搜索开着时系统不让别的程序切换前台窗口，点了 Dock 也出不来：先按 Esc 收起它。返回是否收起过
+fn close_start() -> bool {
+    let open = || tasks::class_of(unsafe { GetForegroundWindow() }) == "Windows.UI.Core.CoreWindow";
+    if !open() { return false; }
+    // 搜索框里有字时，第一下只清空文字
+    for _ in 0..2 {
+        tasks::keys(&[windows::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE]);
+        let t = Instant::now();
+        while t.elapsed() < Duration::from_millis(250) {
+            if !open() { return true; }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+    true
+}
+/// 窗口正铺满它所在的整块屏
+fn fills(h: HWND) -> bool {
+    let (mut r, mut i) = (RECT::default(), MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() });
+    unsafe {
+        IsWindowVisible(h).as_bool() && !IsIconic(h).as_bool() && GetWindowRect(h, &mut r).is_ok()
+            && GetMonitorInfoW(MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST), &mut i).as_bool() && covers(r, i.rcMonitor, IsZoomed(h).as_bool())
+    }
+}
+
 pub struct View {
     pub id: String,
     pub mon: isize,
@@ -132,7 +156,8 @@ impl View {
         })
     }
     fn has(&self, h: isize) -> bool {
-        [&self.bar.surf, &self.dock.surf, &self.dock.sensor].into_iter().chain([&self.pop, &self.sub].into_iter().flatten().map(|p| &p.surf)).any(|s| s.hwnd.0 as isize == h)
+        [&self.bar.surf, &self.dock.surf, &self.dock.sensor].into_iter().any(|s| s.hwnd.0 as isize == h)
+            || [&self.pop, &self.sub].into_iter().flatten().any(|p| p.has_hwnd(h))
     }
     fn is(&self, i: &Info) -> bool { self.id == i.id && self.mon == i.mon && self.screen == i.rect && self.scale == i.scale }
 }
@@ -253,11 +278,11 @@ impl App {
             .filter(|(id, _)| { let (b, d) = c.on_screen(id); c.dock && d || c.bar && b && c.in_zones("tasks") }).map(|v| v.1).collect()
     }
     /// 当前这块屏要不要列出这个窗口
-    pub fn lists(&self, w: &tasks::Win) -> bool { self.rest.is_empty() || !self.cfg.wins_here || mine(w.mon, self.mon, &self.listers) }
+    pub fn lists(&self, w: &tasks::Win) -> bool { !w.away && (self.rest.is_empty() || !self.cfg.wins_here || mine(w.mon, self.mon, &self.listers)) }
     /// 当前这块屏上最前面的窗口。只有一块屏时就是前台窗口；没有时为 0
     pub fn front(&self) -> isize {
         if self.rest.is_empty() || self.fg != 0 && mon_of(self.fg) == self.mon { return self.fg; }
-        self.mru.iter().copied().find(|h| self.wins.iter().any(|w| w.hwnd == *h && w.mon == self.mon) && !unsafe { IsIconic(tasks::hw(*h)) }.as_bool()).unwrap_or(0)
+        self.mru.iter().copied().find(|h| self.wins.iter().any(|w| w.hwnd == *h && w.mon == self.mon) && !unsafe { IsIconic(tasks::hw(*h)) }.as_bool() && !(self.cfg.desk_here && tasks::cloaked(tasks::hw(*h)) != 0)).unwrap_or(0)
     }
 
     /// 这块屏被全屏窗口占着时是哪个窗口；0 没有
@@ -280,6 +305,27 @@ impl App {
         let still = unsafe { IsWindowVisible(tasks::hw(k)).as_bool() && !IsIconic(tasks::hw(k)).as_bool() } && covers(rect(k), s, false)
             && [(2, 2), (1, 1), (3, 1), (1, 3), (3, 3)].iter().any(|(x, y)| unsafe { GetAncestor(WindowFromPoint(POINT { x: s.left + w * x / 4, y: s.top + t * y / 4 }), GA_ROOT) }.0 as isize == k);
         if still { k } else { 0 }
+    }
+
+    /// 打开或切到别的应用前调用：收起开始菜单，再从铺满屏幕的游戏手里接过焦点
+    pub fn step_out(&self) {
+        if cfg!(feature = "shot") { return; }
+        if !close_start() { return self.take_front(); }
+        // 开始菜单收起时焦点回到了游戏，等它处理完「激活」再接走，否则它会晚一步置顶
+        std::thread::sleep(Duration::from_millis(60));
+        self.take_front();
+        std::thread::sleep(Duration::from_millis(60));
+    }
+    /// 后面是铺满屏幕的游戏时，先把焦点接到自己手里，和点系统任务栏一样。
+    /// 要在收起面板之前调用：收起时焦点会还给游戏，很多窗口化全屏的游戏一拿到焦点就置顶，把 Dock 和要打开的应用都压在下面
+    pub fn take_front(&self) {
+        if cfg!(feature = "shot") { return; }
+        // 开始菜单、我们的面板不在窗口列表里，这里找到的是它们后面的那个
+        let Some(k) = self.mru.iter().copied().find(|h| self.wins.iter().any(|w| w.hwnd == *h)) else { return };
+        if !fills(tasks::hw(k)) { return; }
+        let (d, b) = (&self.dock.surf, &self.bar.surf);
+        let Some(s) = [(self.cfg.dock_on(), d), (self.cfg.bar_on(), b)].into_iter().find(|(on, s)| *on && s.shown.get()).map(|x| x.1) else { return };
+        unsafe { let _ = SetForegroundWindow(s.hwnd); }
     }
 
     /// 接上的显示器与现在的界面不一致

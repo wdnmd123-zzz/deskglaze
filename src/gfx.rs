@@ -68,6 +68,8 @@ pub struct Gfx {
     pub dark: bool,
     /// 配色方案（PALS 下标）
     pub pal: u8,
+    /// 主题插件的配色，盖过 pal
+    pub tones: Option<[(u32, u32); 2]>,
     pub accent: C,
     /// 边框、阴影强弱（1 为默认），字体序号
     pub edge: f32,
@@ -118,7 +120,7 @@ impl Gfx {
             let has = |f: PCWSTR| all.as_ref().is_none_or(|c: &IDWriteFontCollection| { let (mut i, mut ok) = (0, Default::default()); c.FindFamilyName(f, &mut i, &mut ok).is_err() || ok.as_bool() });
             let or = |new: PCWSTR, old: PCWSTR| if has(new) { new } else { old };
             let fams = (or(w!("Segoe UI Variable Text"), w!("Segoe UI")), or(w!("Segoe Fluent Icons"), w!("Segoe MDL2 Assets")));
-            Ok(Gfx { fams, old_icons: !has(w!("Segoe Fluent Icons")), dw, rt, brush, p_text, p_bold, p_smooth, rmode: std::cell::Cell::new(1), fmts: Default::default(), widths: Default::default(), lines: Default::default(), clips: Default::default(), comp: None, acrylic: false, queue: None, dark: false, pal: 0, accent: rgba(0x0A84FF, 1.0), edge: 1.0, shadow: 1.0, font: 0, style: 0, alpha: 0.55, blur: 1.0, ink: Default::default(), grads: Default::default(), origin: Default::default(), lens: Default::default(), bend: Default::default(), dry: std::cell::Cell::new(false), look: std::cell::Cell::new(255) })
+            Ok(Gfx { fams, old_icons: !has(w!("Segoe Fluent Icons")), dw, rt, brush, p_text, p_bold, p_smooth, rmode: std::cell::Cell::new(1), fmts: Default::default(), widths: Default::default(), lines: Default::default(), clips: Default::default(), comp: None, acrylic: false, queue: None, dark: false, pal: 0, tones: None, accent: rgba(0x0A84FF, 1.0), edge: 1.0, shadow: 1.0, font: 0, style: 0, alpha: 0.55, blur: 1.0, ink: Default::default(), grads: Default::default(), origin: Default::default(), lens: Default::default(), bend: Default::default(), dry: std::cell::Cell::new(false), look: std::cell::Cell::new(255) })
         }
     }
 
@@ -155,7 +157,7 @@ impl Gfx {
     // 主题色
     pub fn lit(&self) -> bool { match self.ink.get() { 1 => true, 2 => false, _ => self.dark } }
     /// 当前配色的 (底色, 文字)
-    fn duo(&self) -> (u32, u32) { let p = &crate::config::PALS[self.pal as usize]; if self.dark { p.dark } else { p.light } }
+    fn duo(&self) -> (u32, u32) { if let Some([d, l]) = self.tones { return if self.dark { d } else { l }; } let p = &crate::config::PALS[self.pal as usize]; if self.dark { p.dark } else { p.light } }
     pub fn base(&self, a: f32) -> C { rgba(self.duo().0, a) }
     pub fn fg(&self) -> C { if self.pal > 0 && self.ink.get() == 0 { return rgba(self.duo().1, 0.97); } if self.lit() { rgba(0xFFFFFF, 0.95) } else { rgba(0x101012, 0.92) } }
     pub fn fg2(&self) -> C { if self.pal > 0 && self.ink.get() == 0 { return rgba(self.duo().1, 0.64); } if self.lit() { rgba(0xFFFFFF, 0.60) } else { rgba(0x000000, 0.64) } }
@@ -296,6 +298,26 @@ impl Gfx {
     }
     pub fn path(&self, p: &ID2D1Geometry, c: C) { unsafe { self.rt.FillGeometry(p, self.br(c), None) } }
     pub fn line_path(&self, p: &ID2D1Geometry, c: C, w: f32) { unsafe { self.rt.DrawGeometry(p, self.br(c), w, None) } }
+    /// 折线
+    pub fn poly(&self, v: &[(f32, f32)], c: C, w: f32) {
+        if self.dry.get() || v.len() < 2 { return; }
+        let at = |p: &(f32, f32)| Vector2 { X: p.0, Y: p.1 };
+        unsafe {
+            let Some((p, o)) = self.rt.GetFactory().ok().and_then(|f| f.CreatePathGeometry().ok()).and_then(|p| Some((p.clone(), p.Open().ok()?))) else { return };
+            o.BeginFigure(at(&v[0]), D2D1_FIGURE_BEGIN_HOLLOW);
+            for q in &v[1..] { o.AddLine(at(q)); }
+            o.EndFigure(D2D1_FIGURE_END_OPEN);
+            if o.Close().is_ok() { if let Ok(p) = p.cast::<ID2D1Geometry>() { self.line_path(&p, c, w); } }
+        }
+    }
+    /// 圆弧，从正上方顺时针走 v 圈（0..1）；大小不限，边缘平滑
+    pub fn arc(&self, at: (f32, f32), rad: f32, v: f32, c: C, w: f32) {
+        if v >= 0.999 { return self.stroke(R::new(at.0 - rad, at.1 - rad, 2.0 * rad, 2.0 * rad), rad, c, w); }
+        let n = (v * 96.0).ceil().max(1.0);
+        let p: Vec<_> = (0..=n as usize).map(|i| { let a = v * i as f32 / n * std::f32::consts::TAU; (at.0 + rad * a.sin(), at.1 - rad * a.cos()) }).collect();
+        self.poly(&p, c, w);
+        for q in [p[0], p[p.len() - 1]] { self.circle(q.0, q.1, w / 2.0, c); }
+    }
     /// 之后的内容按形状裁剪、整体半透明，直到 unlayer
     pub fn layer(&self, r: R, p: &ID2D1Geometry, op: f32) {
         let mut q = D2D1_LAYER_PARAMETERS { contentBounds: r.d2(), geometricMask: std::mem::ManuallyDrop::new(Some(p.clone())), maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, maskTransform: Matrix3x2 { M11: 1.0, M12: 0.0, M21: 0.0, M22: 1.0, M31: 0.0, M32: 0.0 }, opacity: op, opacityBrush: std::mem::ManuallyDrop::new(None), layerOptions: D2D1_LAYER_OPTIONS_NONE };
@@ -831,7 +853,9 @@ impl Surface {
 
     pub fn draw_a(&self, g: &Gfx, alpha: u8, f: impl FnOnce(&Gfx)) { self.draw_in(g, alpha, None, f) }
     /// part 有值时只重画这一块，其余留着上一帧的；窗口软件绘制，耗时与面积成正比
-    pub fn draw_in(&self, g: &Gfx, alpha: u8, part: Option<R>, f: impl FnOnce(&Gfx)) {
+    pub fn draw_in(&self, g: &Gfx, alpha: u8, part: Option<R>, f: impl FnOnce(&Gfx)) { self.draw_then(g, alpha, part, f, |_, _, _| {}) }
+    /// f 画完、交给系统之前，由 then 再直接改一遍像素；f 返回的东西转交给 then，见 bits
+    pub fn draw_then<T>(&self, g: &Gfx, alpha: u8, part: Option<R>, f: impl FnOnce(&Gfx) -> T, then: impl FnOnce(T, &mut [u8], (i32, i32))) {
         if self.w <= 0 || self.h <= 0 { return; }
         unsafe {
             if g.rt.BindDC(self.dc, &RECT { left: 0, top: 0, right: self.w, bottom: self.h }).is_err() { return; }
@@ -843,10 +867,10 @@ impl Surface {
             let part = part.map(|r| { let (x, y) = ((r.x * s).floor() / s, (r.y * s).floor() / s); R::new(x, y, ((r.x + r.w) * s).ceil() / s - x, ((r.y + r.h) * s).ceil() / s - y) });
             if part.is_some() { g.clip(part); }
             g.rt.Clear(Some(&rgba(0, 0.0)));
-            f(g);
+            let t = f(g);
             if part.is_some() { g.clip(None); }
             let _ = g.rt.EndDraw(None, None);
-            let _ = GdiFlush();
+            self.bits(|px, size| then(t, px, size));
             let b = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, BlendFlags: 0, SourceConstantAlpha: alpha, AlphaFormat: AC_SRC_ALPHA as u8 };
             let _ = UpdateLayeredWindow(self.hwnd, None, Some(&POINT { x: self.x, y: self.y }), Some(&SIZE { cx: self.w, cy: self.h }),
                 Some(self.dc), Some(&POINT::default()), COLORREF(0), Some(&b), ULW_ALPHA);
@@ -854,15 +878,30 @@ impl Surface {
         if !self.shown.get() { self.show(true); }
     }
 
-    /// 很小又每帧都变的图层：直接写像素（预乘 BGRA），不经过显卡再读回来，快几十倍
-    pub fn poke(&self, f: impl FnOnce(&mut [u8], i32, i32)) {
+    /// 直接读写像素（预乘 BGRA）和窗口的宽高；没有位图，或者换大小时新的没建成、手里还是旧的，返回假
+    fn bits(&self, f: impl FnOnce(&mut [u8], (i32, i32))) -> bool {
         let mut bm = BITMAP::default();
         unsafe {
-            if self.w <= 0 || self.h <= 0 || GetObjectW(self.bmp.into(), size_of::<BITMAP>() as i32, Some(&mut bm as *mut _ as _)) == 0 || bm.bmBits.is_null() { return; }
+            if self.w <= 0 || self.h <= 0 || GetObjectW(self.bmp.into(), size_of::<BITMAP>() as i32, Some(&mut bm as *mut _ as _)) == 0 || bm.bmBits.is_null() || (bm.bmWidth, bm.bmHeight) != (self.w, self.h) { return false; }
             let _ = GdiFlush();
-            let px = std::slice::from_raw_parts_mut(bm.bmBits as *mut u8, (self.w * self.h * 4) as usize);
-            px.fill(0);
-            f(px, self.w, self.h);
+            f(std::slice::from_raw_parts_mut(bm.bmBits as *mut u8, (self.w * self.h * 4) as usize), (self.w, self.h));
+        }
+        true
+    }
+    /// 只改一小块（物理像素），其余留着上一帧的，也只把这一块交给系统
+    pub fn patch(&self, r: RECT, f: impl FnOnce(&mut [u8], (i32, i32))) {
+        let r = RECT { left: r.left.max(0), top: r.top.max(0), right: r.right.min(self.w), bottom: r.bottom.min(self.h) };
+        if r.left >= r.right || r.top >= r.bottom || !self.bits(f) { return; }
+        let b = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, BlendFlags: 0, SourceConstantAlpha: 255, AlphaFormat: AC_SRC_ALPHA as u8 };
+        let (size, from) = (SIZE { cx: self.w, cy: self.h }, POINT::default());
+        let u = UPDATELAYEREDWINDOWINFO { cbSize: size_of::<UPDATELAYEREDWINDOWINFO>() as u32, psize: &size, hdcSrc: self.dc, pptSrc: &from, pblend: &b, dwFlags: ULW_ALPHA, prcDirty: &r, ..Default::default() };
+        unsafe { let _ = UpdateLayeredWindowIndirect(self.hwnd, &u); }
+    }
+
+    /// 很小又每帧都变的图层：直接写像素（预乘 BGRA），不经过显卡再读回来，快几十倍
+    pub fn poke(&self, f: impl FnOnce(&mut [u8], i32, i32)) {
+        if !self.bits(|px, (w, h)| { px.fill(0); f(px, w, h); }) { return; }
+        unsafe {
             let b = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, BlendFlags: 0, SourceConstantAlpha: 255, AlphaFormat: AC_SRC_ALPHA as u8 };
             let _ = UpdateLayeredWindow(self.hwnd, None, Some(&POINT { x: self.x, y: self.y }), Some(&SIZE { cx: self.w, cy: self.h }), Some(self.dc), Some(&POINT::default()), COLORREF(0), Some(&b), ULW_ALPHA);
         }
@@ -1029,12 +1068,80 @@ pub fn hicon_pixels(hi: HICON) -> Option<(u32, Vec<u8>)> {
     }
 }
 
+/// 把边长 size 的方图缩放成边长 n，叠到 (x, y)；两边都是预乘的 BGRA，(w, h) 是 px 的宽高。
+/// 给动画用：不必每帧新建位图、再画一遍它下面的东西
+pub fn lay(px: &mut [u8], (w, h): (i32, i32), (x, y, n): (i32, i32, i32), size: u32, src: &[u8]) {
+    let (n0, k) = (size as usize, size as f32 / n.max(1) as f32);
+    if n <= 0 || n0 == 0 || src.len() < n0 * n0 * 4 { return; }
+    // 每个目标像素从第几个源像素取起、各占多少：放大时按远近混合相邻两个，缩小时盖到的都算上
+    let wide = k.max(1.0);
+    let taps: Vec<(usize, Vec<f32>)> = (0..n).map(|i| {
+        let c = (i as f32 + 0.5) * k - 0.5;
+        let (a, b) = ((c - wide).ceil().max(0.0) as usize, ((c + wide).floor() as usize).min(n0 - 1));
+        let v: Vec<f32> = (a..=b).map(|j| (1.0 - (j as f32 - c).abs() / wide).max(0.0)).collect();
+        let sum = v.iter().sum::<f32>().max(1e-6);
+        (a, v.iter().map(|t| t / sum).collect())
+    }).collect();
+    // 先横着缩放每一行，再竖着合成
+    let rows: Vec<[f32; 4]> = (0..n0).flat_map(|j| taps.iter().map(move |(a, v)| std::array::from_fn(|c| v.iter().enumerate().map(|(i, t)| src[(j * n0 + a + i) * 4 + c] as f32 * t).sum()))).collect();
+    for (j, (a, v)) in taps.iter().enumerate().filter(|(j, _)| (0..h).contains(&(y + *j as i32))) {
+        for i in (0..n).filter(|i| (0..w).contains(&(x + i))) {
+            let c: [f32; 4] = std::array::from_fn(|c| v.iter().enumerate().map(|(k, t)| rows[(a + k) * n as usize + i as usize][c] * t).sum());
+            let p = &mut px[(((y + j as i32) * w + x + i) * 4) as usize..][..4];
+            for (p, q) in p.iter_mut().zip(c) { *p = (q + *p as f32 * (1.0 - c[3] / 255.0) + 0.5).min(255.0) as u8; }
+        }
+    }
+}
+
 #[allow(dead_code)]
 pub fn h(s: &str) -> HSTRING { HSTRING::from(s) }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn laying() {
+        // 大小一样就是原样；透明的地方不动，半透明的和底下混合
+        let src = [[0u8, 0, 0, 0], [10, 20, 30, 255], [64, 0, 0, 128], [0, 0, 200, 255]].concat();
+        let back = [100u8, 100, 100, 255];
+        let mut px = back.repeat(4 * 3);
+        lay(&mut px, (4, 3), (1, 0, 2), 2, &src);
+        let at = |px: &[u8], x: usize, y: usize| <[u8; 4]>::try_from(&px[(y * 4 + x) * 4..][..4]).unwrap();
+        assert_eq!((at(&px, 1, 0), at(&px, 2, 0), at(&px, 2, 1)), (back, [10, 20, 30, 255], [0, 0, 200, 255]));
+        assert_eq!(at(&px, 1, 1), [114, 50, 50, 255]);
+        assert_eq!((at(&px, 0, 0), at(&px, 3, 1), at(&px, 1, 2)), (back, back, back));
+        // 纯色怎么缩放都还是纯色，边上不发虚，也不写到外面
+        for (size, n) in [(16, 21), (32, 20), (48, 13), (7, 64), (1, 5)] {
+            let mut px = vec![0u8; 80 * 80 * 4];
+            lay(&mut px, (80, 80), (3, 5, n), size, &[9, 90, 200, 255].repeat((size * size) as usize));
+            for (i, p) in px.chunks_exact(4).enumerate() {
+                let (x, y) = (i as i32 % 80, i as i32 / 80);
+                assert_eq!(p, if (3..3 + n).contains(&x) && (5..5 + n).contains(&y) { [9, 90, 200, 255] } else { [0; 4] }, "{size}→{n} ({x},{y})");
+            }
+        }
+        // 伸出窗口的部分不画
+        lay(&mut px, (4, 3), (-3, -3, 5), 2, &src);
+        lay(&mut px, (4, 3), (3, 2, 9), 2, &src);
+        lay(&mut px, (4, 3), (9, 9, 4), 2, &src);
+        lay(&mut px, (4, 3), (0, 0, 0), 2, &src);
+    }
+
+    /// 换大小时新位图没建成，手里还是旧的：照新的大小读写就越界了
+    #[test]
+    fn stale_bitmap() {
+        let mut s = Surface::bare(w!("STATIC"), false, 1.0).unwrap();
+        let got = |s: &Surface| { let mut n = None; assert_eq!(s.bits(|px, size| n = Some((px.len(), size))), n.is_some()); n };
+        assert_eq!(got(&s), None);
+        s.place(0, 0, 8, 4);
+        assert_eq!(got(&s), Some((8 * 4 * 4, (8, 4))));
+        for wrong in [(16, 4), (8, 40), (4, 4)] {
+            (s.w, s.h) = wrong;
+            assert_eq!(got(&s), None, "{wrong:?}");
+        }
+        s.place(0, 0, 16, 40);
+        assert_eq!(got(&s), Some((16 * 40 * 4, (16, 40))));
+    }
 
     /// 要有桌面、开着透明效果，只手动运行：cargo test live_glass -- --ignored
     #[test]
