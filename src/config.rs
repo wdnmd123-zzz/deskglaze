@@ -76,7 +76,7 @@ opts! {
         tile = true, magnify = true, autohide = false, hide_taskbar = true, tray_host = true, own_toasts = true, previews = true, update = true,
         apps_button = true, show_bin = true, apps_names = true, apps_tools = false, apps_junk = false, show_running = true, labels = true, bounce = true, genie = true, wobble = false, click_min = true, wheel = false,
         bar = true, st_battery = true, st_percent = false, st_net = true, st_volume = true, st_control = true, dnd = false, admin = true,
-        dock = true, lens = false, task_names = false, dot_accent = false, accent_auto = false, bar_bold = false, dim = false, hover_box = false, apps_end = false, stack = true, wins_here = true, tray_notes = true, tray_drag = false, bar_autohide = false, lunar = true,
+        dock = true, lens = false, task_names = false, dot_accent = false, accent_auto = false, bar_bold = false, dim = false, hover_box = false, apps_end = false, stack = true, wins_here = true, tray_notes = true, tray_drag = false, bar_autohide = false, lunar = true, bar_desktop = true,
     }
     num {
         icon = 48.0, 28.0, 80.0; mag_scale = 1.6, 1.1, 2.2; gap = 6.0, 0.0, 24.0; radius = 0.30, 0.0, 0.5;
@@ -93,7 +93,7 @@ opts! {
         panel_style = 0, 5; apps_style = 0, 5; apps_view = 0, 7; apps_fx = 0, 4; apps_tab = 1, 5;
         bar_pos = 0, 2; dock_pos = 0, 3; hide_when = 0, 3; dot_style = 0, 6; icon_look = 0, 4; bar_pill = 0, 3; font = 0, 5;
         lang = 0, 3; palette = 0, 12; bar_user = 0, 3; bar_wheel = 0, 3; bar_dbl = 0, 4;
-        hot_a = 0, 9; hot_b = 0, 9; hot_c = 0, 9; hot_d = 0, 9; media_src = 2, 3;
+        hot_a = 0, 9; hot_b = 0, 9; hot_c = 0, 9; hot_d = 0, 9; media_src = 2, 3; bar_desktop_mode = 0, 3;
     }
 }
 
@@ -594,6 +594,11 @@ mod tests {
         assert_eq!(c.clock, t!("clock.1"));
         assert_eq!(Config::parse("").media_src, 2);
         assert_eq!(Config::parse("media_src=1").media_src, 1);
+        assert!(Config::parse("").bar_desktop);
+        assert!(!Config::parse("bar_desktop=0").bar_desktop);
+        assert_eq!(Config::parse("").bar_desktop_mode, 0);
+        assert_eq!(Config::parse("bar_desktop_mode=1").bar_desktop_mode, 1);
+        assert_eq!(Config::parse("bar_desktop_mode=2").bar_desktop_mode, 2);
     }
     #[test]
     fn plugin_order() {

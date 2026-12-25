@@ -11,7 +11,7 @@ use std::collections::HashMap;
 use windows::Win32::Graphics::Direct2D::ID2D1Bitmap;
 
 #[derive(Clone, Debug, PartialEq)]
-pub enum Hit { Logo, User, App, Edit, Window, Native(usize), Tray(isize, u32), More, Ime, Desk, Control, Clock, Bell, Plug(usize), Gap, Start, /** Dock 条目的键 */ Task(String), /** 单个窗口 */ Win(isize) }
+pub enum Hit { Logo, User, App, Edit, Window, Native(usize), Tray(isize, u32), More, Ime, Desk, Control, Clock, Bell, Plug(usize), Gap, Start, /** Dock 条目的键 */ Task(String), /** 单个窗口 */ Win(isize), ShowDesktop }
 
 /// 正按着的任务按钮、插件或托盘图标：松开才算点击，移动超过几像素算拖动
 pub struct Hold { hit: Hit, b: u8, x: f32, pub on: bool }
@@ -137,7 +137,7 @@ fn name(h: &Hit) -> String { format!("{h:?}") }
 
 /// 顶栏上的一小块：宽度、点击目标、画法
 struct Piece { w: f32, hit: Hit, d: D }
-enum D { Logo, User, Start, Task(usize), Win(usize, isize), Line, Clock(String, String), Text(String, bool, Al), Status, Desks, Tray(usize), Glyph(u32), Plug(usize), Bell(usize), Gap }
+enum D { Logo, User, Start, Task(usize), Win(usize, isize), Line, Clock(String, String), Text(String, bool, Al), Status, Desks, Tray(usize), Glyph(u32), Plug(usize), Bell(usize), Gap, ShowDesktop }
 
 /// 第 from 个拖到左边在 x 处时该排第几；rs 是各项从左到右的位置。
 /// 它的前沿过了谁的中点就越过谁。各项有宽有窄，所以按「把它抽走、后面的往前补齐」来比：结果只取决于 x，不会来回跳
@@ -192,6 +192,22 @@ fn arrange(w: [&[f32]; 3], x0: f32, x1: f32, isle: bool) -> [(f32, usize, usize)
     let (mut le, mut lw) = (0, 0.0);
     while le < w[0].len() && x0 + lw + w[0][le] <= limit { lw += w[0][le]; le += 1; }
     [(x0, 0, le), (c0, 0, ce), (r0, rs, w[2].len())]
+}
+
+/// 判断单屏「显示桌面」本次该还原 (true) 还是最小化 (false)
+fn decide_desktop_toggle(
+    live: &[isize],
+    prefs_vis: bool,
+    stashed: Option<(&[isize], bool)>,
+    is_minimized: impl Fn(isize) -> bool,
+    prefs_min: bool,
+) -> bool {
+    let Some((wins, sp)) = stashed else { return false };
+    let has_restorable = (sp && prefs_min) || wins.iter().any(|&h| is_minimized(h));
+    if !has_restorable { return false; }
+    if live.is_empty() && !prefs_vis { return true; }
+    // 若当前未最小化的窗口全部都在上次暂存里（说明它们拒绝了最小化）且没有新窗口，则执行还原
+    !prefs_vis && live.iter().all(|h| wins.contains(h))
 }
 
 impl App {
@@ -348,6 +364,9 @@ impl App {
                 }
             }
         }
+        if c.bar_desktop {
+            zones[2].push(Piece { w: c.bar_icon + 16.0, hit: Hit::ShowDesktop, d: D::ShowDesktop });
+        }
         let pad = 8.0 + rad * 0.3;
         // 灵动岛占据正中，原本居中的模块移到右侧最前面
         let gap = self.island_gap();
@@ -391,7 +410,12 @@ impl App {
             let mut row: Vec<(&Piece, f32, f32)> = vec![];
             for (z, &(mut x, from, to)) in pos.iter().enumerate() { for p in &zones[z][from..to] { row.push((p, x, x)); x += p.w; } }
             // 点击范围延伸到屏幕边缘；拖动时也按各自的位置算
-            hits = row.iter().filter(|p| !matches!(p.0.d, D::Gap | D::Line)).map(|p| (R::new(p.1, 0.0, p.0.w, surf_h), p.0.hit.clone())).collect();
+            hits = row.iter().filter(|p| !matches!(p.0.d, D::Gap | D::Line)).map(|p| {
+                let w = if matches!(p.0.hit, Hit::ShowDesktop) {
+                    (if float { plate.x + plate.w } else { sw } - p.1).max(p.0.w)
+                } else { p.0.w };
+                (R::new(p.1, 0.0, w, surf_h), p.0.hit.clone())
+            }).collect();
             // 拖动排序：拿着的跟着鼠标，同类的滑过去让位
             let mut held = None;
             if let Some(k) = &b.carry {
@@ -440,6 +464,14 @@ impl App {
                                 let q = if pl.has_bg() { R::new(r.x + 1.5, py, (r.w - 3.0).max(4.0), box_h) } else { R::new(r.x, py, r.w, box_h) };
                                 let qrad = if pl.has_bg() { (q.h / 2.0).min(18.0) } else { 6.0f32.max(rad - 3.0) };
                                 g.fill(q, qrad, if pl.has_bg() { rgba(0xFFFFFF, if g.lit() { 0.08 } else { 0.14 }) } else { g.hover() });
+                            }
+                            D::ShowDesktop => {
+                                let sep = c.bar_pill != 2 && pos[2].2 - pos[2].1 > 1;
+                                let q = if sep { R::new(r.x + 5.0, y + 3.0, r.w - 5.0, bh - 6.0) }
+                                    else if c.bar_pill == 2 { R::new(r.x + 1.5, y + 3.0, r.w - 3.0, bh - 6.0) }
+                                    else { R::new(r.x, y + 3.0, r.w, bh - 6.0) };
+                                let qrad = if c.bar_pill == 2 { (bh - 6.0) / 2.0 } else { 5.0f32.max(rad - 3.0) };
+                                g.fill(q, qrad, g.hover());
                             }
                             _ => g.fill(R::new(r.x, y + 3.0, r.w, bh - 6.0), 5.0f32.max(rad - 3.0), g.hover()),
                         }
@@ -595,6 +627,14 @@ impl App {
                                 k += c.bar_icon + 11.0;
                             }
                         }
+                        D::ShowDesktop => {
+                            let sep = c.bar_pill != 2 && pos[2].2 - pos[2].1 > 1;
+                            if sep {
+                                g.fill(R::new(x + 1.5, y + bh * 0.26, 1.0, bh * 0.48), 0.0, g.line());
+                            }
+                            let btn = if sep { R::new(x + 5.0, y, p.w - 5.0, bh) } else { r };
+                            g.glyph(0xE7F4, btn, (c.bar_icon - 1.0).max(12.0), fg);
+                        }
                     }
                 }
             }
@@ -645,7 +685,7 @@ impl App {
             }
         }
         // 插件只有左键能拖，右键照旧按下就出菜单
-        if let Some(h @ (Hit::Task(_) | Hit::Win(_) | Hit::Tray(..) | Hit::Plug(_))) = hit.filter(|h| b == 0 || !matches!(h, Hit::Plug(_))) {
+        if let Some(h @ (Hit::Task(_) | Hit::Win(_) | Hit::Tray(..) | Hit::Plug(_) | Hit::ShowDesktop)) = hit.filter(|h| b == 0 || !matches!(h, Hit::Plug(_) | Hit::ShowDesktop)) {
             if matches!(h, Hit::Task(_) | Hit::Win(_)) {
                 self.untimer(crate::app::T_HOVER);
                 self.dock.armed = false;
@@ -681,7 +721,7 @@ impl App {
     pub fn bar_drag(&mut self, x: i32, y: i32) -> bool {
         let lx = self.bar.surf.to_logical(x, y).0;
         let Some(d) = &mut self.bar.hold else { return false };
-        if d.b != 0 || matches!(d.hit, Hit::Tray(..)) { return true; }
+        if d.b != 0 || matches!(d.hit, Hit::Tray(..) | Hit::ShowDesktop) { return true; }
         if !d.on {
             if (lx - d.x).abs() <= 8.0 { return true; }
             d.on = true;
@@ -721,6 +761,56 @@ impl App {
     }
     /// 把启用的插件排到同一处的另一个插件那里；拖动时连续调用，松手后才保存
     pub fn plug_move(&mut self, id: &str, to: &str) { self.cfg.plug_move(id, to, &self.plugins.row(id)); }
+
+    /// 对单个显示器独立执行「显示桌面 / 还原窗口」，不影响其他显示器
+    fn toggle_monitor_desktop(&mut self, mon: isize) {
+        let live = self.tasks.on_monitor(mon);
+        let prefs_vis = self.prefs.as_ref().is_some_and(|p| !p.min && p.surf.shown.get() && crate::view::mon_of(p.surf.hwnd.0 as isize) == mon);
+        let prefs_min = self.prefs.as_ref().is_some_and(|p| p.min);
+        let restore = {
+            let st = self.desk_stash.get(&mon).map(|(v, p)| (v.as_slice(), *p));
+            decide_desktop_toggle(&live, prefs_vis, st, |h| {
+                let w = tasks::hw(h);
+                unsafe { IsWindow(Some(w)).as_bool() && IsIconic(w).as_bool() }
+            }, prefs_min)
+        };
+        if restore {
+            if let Some((wins, sp)) = self.desk_stash.remove(&mon) {
+                let to_open: Vec<isize> = wins.into_iter().rev().filter(|&h| {
+                    let w = tasks::hw(h);
+                    unsafe { IsWindow(Some(w)).as_bool() && IsIconic(w).as_bool() }
+                }).collect();
+                let last = to_open.len().saturating_sub(1);
+                for (i, h) in to_open.into_iter().enumerate() {
+                    tasks::restore_desktop(h, i == last && !sp);
+                }
+                if sp && self.prefs.as_ref().is_some_and(|p| p.min) {
+                    self.home(|a| a.open_prefs());
+                }
+            }
+            return;
+        }
+        if live.is_empty() && !prefs_vis { return; }
+        for &h in &live { tasks::minimize_desktop(h); }
+        if prefs_vis {
+            if let Some(p) = &mut self.prefs { p.min = true; p.surf.show(false); }
+            self.dirty_docks();
+        }
+        self.desk_stash.insert(mon, (live, prefs_vis));
+    }
+
+    /// 点击顶栏最右侧「显示桌面」按钮：0 仅当前屏 1 仅主屏 2 全部屏幕
+    fn show_desktop(&mut self) {
+        self.close_pop();
+        match self.cfg.bar_desktop_mode {
+            2 => tasks::keys(&[VK_LWIN, VK_D]),
+            1 => {
+                let mon = crate::view::displays().into_iter().find(|d| d.primary).map(|d| d.mon).unwrap_or(self.mon);
+                self.toggle_monitor_desktop(mon);
+            }
+            _ => self.toggle_monitor_desktop(self.mon),
+        }
+    }
 
     /// btn：0 左 1 右 2 中 3 双击
     pub fn bar_click(&mut self, btn: u8, x: i32, y: i32) {
@@ -768,6 +858,18 @@ impl App {
             let m = vec![f(t!("bar.show.battery"), "st_battery", c.st_battery), f(t!("bar.show.percent"), "st_percent", c.st_percent), f(t!("bar.show.net"), "st_net", c.st_net), f(t!("bar.show.volume"), "st_volume", c.st_volume), mi(t!("bar.show.control"), Act::Goto(6)), mi(t!("menu.settings"), Act::Settings)];
             return self.toggle(Kind::Menu(m), At::Below(r.x));
         }
+        if btn == 1 && h == Hit::ShowDesktop {
+            let mode = self.cfg.bar_desktop_mode;
+            let m = vec![
+                mi(t!("set.bar.desktop.cur"), Act::Pick("bar_desktop_mode", 0)).check(mode == 0),
+                mi(t!("set.bar.desktop.main"), Act::Pick("bar_desktop_mode", 1)).check(mode == 1),
+                mi(t!("set.bar.desktop.all"), Act::Pick("bar_desktop_mode", 2)).check(mode == 2),
+                sep(),
+                mi(t!("set.bar.desktop"), Act::Toggle("bar_desktop")).check(self.cfg.bar_desktop),
+                mi(t!("menu.settings"), Act::Settings),
+            ];
+            return self.toggle(Kind::Menu(m), At::BelowRight(r.x + r.w));
+        }
         match h {
             Hit::Start => { let at = self.start_at(); self.toggle(Kind::Apps, at) }
             Hit::Logo => self.toggle(Kind::Menu(self.system_menu()), At::Below(r.x)),
@@ -789,6 +891,7 @@ impl App {
             Hit::Plug(i) if btn != 1 && self.plugins.list.get(i).is_some_and(|p| p.panel == "monitor") => self.open_monitor(At::BelowRight(r.x + r.w)),
             Hit::Plug(i) if btn != 1 && self.plugins.list.get(i).is_some_and(|p| p.panel == "custom") => { let id = self.plugins.list[i].id.clone(); self.open_panel(&id, At::Mid(r.x + r.w / 2.0)) }
             Hit::Plug(i) => { let m = self.plugin_menu(i); self.toggle(Kind::Menu(m), At::Below(r.x)) }
+            Hit::ShowDesktop => if btn == 0 || btn == 3 { self.show_desktop(); }
             Hit::Tray(..) | Hit::Gap | Hit::Task(_) | Hit::Win(_) => {}
         }
     }
@@ -1279,5 +1382,21 @@ mod tests {
         assert_eq!(tray_drop_pop(m - 2.0, m + 20.0, 270.0, 92.0, 3, false), None);
         assert_eq!(tray_drop_pop(m + 60.0, m + 25.0, 270.0, 92.0, 3, false), Some(1));
         assert_eq!(tray_drop_pop(m + 250.0, m + 25.0, 270.0, 92.0, 6, true), Some(6));
+    }
+    #[test]
+    fn desktop_toggle_decision() {
+        use super::decide_desktop_toggle as f;
+        // 1. 首次有窗口且无暂存 -> 最小化
+        assert!(!f(&[1, 2], false, None, |_| false, false));
+        // 2. 空屏且暂存里有已最小化窗口 -> 还原
+        assert!(f(&[], false, Some((&[1, 2], false)), |h| h == 1, false));
+        // 3. 顽固窗口拒绝最小化（仍在暂存内）且无新窗口 -> 还原其余已最小化窗口
+        assert!(f(&[2], false, Some((&[1, 2], false)), |h| h == 1, false));
+        // 4. 期间新开了窗口 3 -> 重新执行最小化
+        assert!(!f(&[3], false, Some((&[1, 2], false)), |h| h == 1, false));
+        // 5. 暂存窗口已全部被关闭或已手动还原 -> 最小化
+        assert!(!f(&[], false, Some((&[1, 2], false)), |_| false, false));
+        // 6. 仅设置了设置窗口被收起 -> 还原
+        assert!(f(&[], false, Some((&[], true)), |_| false, true));
     }
 }

@@ -273,7 +273,7 @@ pub struct App {
     room: Vec<[i32; 4]>,
     pub st: Status,
     pub icons: Icons,
-    tasks: Tasks,
+    pub tasks: Tasks,
     pub wins: Vec<Win>,
     pub fg: isize,
     pub mru: Vec<isize>,
@@ -368,6 +368,8 @@ pub struct App {
     /// 窗口还在屏幕上时留下的预览帧，最小化后 DWM 缩略图绑不上
     pub shots: HashMap<isize, Instant>,
     shot_i: usize,
+    /// 各显示器「一键回桌面」暂存：(窗口 Z 序列表, 设置窗口是否被收起)
+    pub desk_stash: HashMap<isize, (Vec<isize>, bool)>,
 }
 pub fn pack_dir() -> std::path::PathBuf { crate::config::dir().join("icons") }
 fn pack() -> HashMap<String, String> {
@@ -455,7 +457,7 @@ impl App {
             top: AppBar::new(top, ABE_TOP), bot: AppBar::new(bot, ABE_BOTTOM), full: false, full_win: 0, pending: false, look: (0, 0, String::new()), closed_at: None,
             pop_from: String::new(), pressed: String::new(), win_order: vec![], tray_at: None, tray_menu: None, pending_launch: None, tray_drag: None, no_fx: vec![], redo_icon: vec![], fronts: vec![], busy: false, fit: Default::default(), at_corner: (0, 0),
             plugins: Default::default(), hot: 0, hot_bad: vec![], icons_due: false, status_due: false, prefs: None, tall: Default::default(), island: None, isle: Default::default(), undo: None, eq: None, level: Default::default(), lift: Default::default(), lift_at: Instant::now(), wheel: 0, dance: false, beating: false, beat_at: Instant::now(), eq2: None, born: Instant::now(),
-            sub: None, leave: false, eat: false, extra: Default::default(), used: Default::default(), caret: Default::default(), shimmer: Default::default(), glide: Default::default(), seen: Default::default(), note_open: Default::default(), cards: Default::default(), wraps: Default::default(), pack: pack(), shots: HashMap::new(), shot_i: 0,
+            sub: None, leave: false, eat: false, extra: Default::default(), used: Default::default(), caret: Default::default(), shimmer: Default::default(), glide: Default::default(), seen: Default::default(), note_open: Default::default(), cards: Default::default(), wraps: Default::default(), pack: pack(), shots: HashMap::new(), shot_i: 0, desk_stash: HashMap::new(),
             g, cfg, ctl, scale, screen, id, mon, rest: vec![], at: None, listers: vec![], st: Default::default(), room: vec![],
         };
         a.rebuild_rest(&all);

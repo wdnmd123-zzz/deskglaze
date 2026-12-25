@@ -271,6 +271,28 @@ impl Tasks {
         out.sort_by_key(|w| w.hwnd);
         out
     }
+
+    /// 指定显示器上、当前虚拟桌面中未最小化的可见顶层窗口（按从前到后的 Z 序）
+    pub fn on_monitor(&self, mon: isize) -> Vec<isize> {
+        unsafe extern "system" fn cb(h: HWND, l: LPARAM) -> windows::core::BOOL {
+            (*(l.0 as *mut Vec<HWND>)).push(h);
+            true.into()
+        }
+        let mut all: Vec<HWND> = Vec::with_capacity(256);
+        unsafe { let _ = EnumWindows(Some(cb), LPARAM(&mut all as *mut _ as isize)); }
+        let me = std::process::id();
+        let mut out = vec![];
+        for h in all {
+            if !self.eligible(h) { continue; }
+            if crate::taskbar::pid_of(h) == me { continue; }
+            if cloaked(h) != 0 { continue; }
+            if unsafe { IsIconic(h) }.as_bool() { continue; }
+            let id = h.0 as isize;
+            if crate::view::note_mon(id) != mon { continue; }
+            out.push(id);
+        }
+        out
+    }
 }
 
 pub fn hw(h: isize) -> HWND { HWND(h as _) }
@@ -354,6 +376,29 @@ fn command(h: isize, c: u32, op: Op) {
     if r.is_err_and(|e| e.code() == E_ACCESSDENIED) { admin::send(op, h); }
 }
 pub fn minimize(h: isize) { command(h, SC_MINIMIZE, Op::Min); }
+/// 单屏「显示桌面」用的最小化：常规窗口发 SC_MINIMIZE，无最小化按钮的无边框窗口用异步最小化兜底
+pub fn minimize_desktop(h: isize) {
+    let w = hw(h);
+    let has_box = (unsafe { GetWindowLongW(w, GWL_STYLE) } as u32 & WS_MINIMIZEBOX.0) != 0;
+    if has_box {
+        minimize(h);
+    } else if !unsafe { ShowWindowAsync(w, SW_MINIMIZE) }.as_bool() {
+        admin::send(Op::Min, h);
+    }
+}
+
+/// 还原被单屏「显示桌面」收起的窗口；保留原本的最大化状态，focus 为真时同时拉到前台
+pub fn restore_desktop(h: isize, focus: bool) {
+    let w = hw(h);
+    unsafe {
+        if !IsWindow(Some(w)).as_bool() || !IsIconic(w).as_bool() { return; }
+        if !ShowWindowAsync(w, SW_RESTORE).as_bool() {
+            admin::send(Op::Restore, h);
+            return;
+        }
+        if focus && !SetForegroundWindow(w).as_bool() { SwitchToThisWindow(w, true); }
+    }
+}
 pub fn close(h: isize) { command(h, SC_CLOSE, Op::Close); }
 pub fn zoom(h: isize) {
     if unsafe { IsZoomed(hw(h)) }.as_bool() { command(h, SC_RESTORE, Op::Restore) } else { command(h, SC_MAXIMIZE, Op::Max) }

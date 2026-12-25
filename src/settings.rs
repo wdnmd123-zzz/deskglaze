@@ -993,6 +993,10 @@ impl App {
             r.switch(t!("set.user.show"), t!("set.user.sub"), self.cfg.zone_of(12) < 3, Act::Toggle("user"));
             if self.cfg.zone_of(12) < 3 { r.pick(t!("set.display"), "bar_user", &[t!("set.user.both"), t!("set.user.pic"), t!("set.user.name")]); }
             r.head(t!("set.actions"));
+            r.switch(t!("set.bar.desktop"), t!("set.bar.desktop.sub"), self.cfg.bar_desktop, Act::Toggle("bar_desktop"));
+            if self.cfg.bar_desktop {
+                r.pick(t!("set.bar.desktop.scope"), "bar_desktop_mode", &[t!("set.bar.desktop.cur"), t!("set.bar.desktop.main"), t!("set.bar.desktop.all")]);
+            }
             r.pick(t!("set.scroll"), "bar_wheel", &[t!("set.scroll.volume"), t!("set.scroll.desks"), t!("set.none")]);
             r.pick(t!("set.double"), "bar_dbl", &[t!("set.none"), t!("set.double.zoom"), t!("set.apps"), t!("set.double.desktop")]);
             return;
