@@ -3,7 +3,7 @@ name: dev-build
 on:
   push:
     branches: [dev]
-    paths: ["src/**", "lang/**", "Cargo.*", "build.rs", ".cargo/**", ".github/**"]
+    paths: ["src/**", "lang/**", "assets/**", "Cargo.*", "build.rs", ".cargo/**", ".github/**"]
   workflow_dispatch:
 permissions:
   contents: read
