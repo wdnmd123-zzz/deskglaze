@@ -455,6 +455,8 @@ impl App {
                 self.bar.sensor.place(a.left, sy, sw, 3);
                 self.bar.sensor.draw(&self.g, |g| g.fill(R::new(0.0, 0.0, 9999.0, 9999.0), 0.0, rgba(0, 0.02)));
                 if !self.away() { self.isle_top(); }
+            } else if self.bar.sensor.buried() {
+                self.bar.sensor.raise();
             }
         } else if self.bar.sensor.shown.get() {
             self.bar.sensor.show(false);

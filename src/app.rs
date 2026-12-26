@@ -875,6 +875,39 @@ impl App {
         } else { self.bot.release(); }
         self.draw_bar();
         self.layout_dock();
+        self.ensure_topmost();
+    }
+
+    /// 只在普通窗口压住当前屏的置顶界面时，按从下到上的顺序恢复整组窗口。
+    pub fn ensure_topmost(&mut self) {
+        if self.full { return; }
+        let dock = self.cfg.dock_on() && self.dock.surf.shown.get();
+        let bar = self.cfg.bar_on() && self.bar.surf.shown.get();
+        let home = !self.away();
+        let buried = (dock && !self.dock.hidden() && self.dock.surf.buried())
+            || self.dock.sensor.buried()
+            || (bar && !self.bar.hidden() && self.bar.surf.buried())
+            || self.bar.sensor.buried()
+            || (home && self.island.as_ref().is_some_and(|i| i.surf.buried()));
+        if !buried { return; }
+
+        // Dock 收起时只清空像素，窗口仍在，感应条被压住时也要一起提。
+        if dock && self.dock.surf.is_top() { self.dock.surf.raise(); }
+        if bar && self.bar.surf.is_top() { self.bar.surf.raise(); }
+        if home {
+            self.isle_top();
+            if bar && !self.bar.hidden() { tray::raise_bar(self.bar.surf.hwnd); }
+        }
+        for s in [&self.dock.sensor, &self.bar.sensor] {
+            if s.shown.get() && s.is_top() { s.raise(); }
+        }
+        if home {
+            if let Some(t) = &self.toast {
+                if t.surf.shown.get() && t.surf.is_top() { t.surf.raise(); }
+            }
+        }
+        if let Some(p) = &self.pop { p.raise_chain(); }
+        if let Some(p) = &self.sub { p.raise_chain(); }
     }
 
     /// Explorer 切换任务栏状态是异步的，可能冲掉占位；核对实际工作区，不符就重新登记
@@ -1288,11 +1321,18 @@ impl App {
                         if !a.away() { a.eq = None; a.isle_top(); a.island_draw(); }
                         a.plug_tick();
                     }
+                    if !a.bar.hidden() && (was || (!a.full && a.bar.surf.buried())) { a.ensure_topmost(); }
                 });
             }
             let d = match i { Some(i) => &self.rest[i].dock, None => &self.dock };
             if !d.dirty && !d.moving(&self.cfg) { continue; }
-            self.at_view(i, |a| { let was = a.dock.hidden(); a.dock.step(&a.cfg.o); if was != a.dock.hidden() { a.plug_tick(); } a.draw_dock(); });
+            self.at_view(i, |a| {
+                let was = a.dock.hidden();
+                a.dock.step(&a.cfg.o);
+                if was != a.dock.hidden() { a.plug_tick(); }
+                a.draw_dock();
+                if !a.dock.hidden() && (was || (!a.full && a.dock.surf.buried())) { a.ensure_topmost(); }
+            });
         }
     }
 
@@ -1425,6 +1465,7 @@ impl App {
             }
             Ev::Timer(T_IME) => {
                 self.check_full();
+                self.each(|a| a.ensure_topmost());
                 let on = self.genie_ok() && self.born.elapsed().as_secs() > 3;
                 fx::arm(on);
                 fx::tend(&if on { self.wins.iter().filter(|w| !w.away && !self.no_fx.contains(&w.hwnd)).map(|w| w.hwnd).collect::<Vec<_>>() } else { vec![] });

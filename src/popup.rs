@@ -230,6 +230,13 @@ impl Drop for Popup {
     }
 }
 impl Popup {
+    /// 父菜单先提，级联子菜单留在它上面。
+    pub fn raise_chain(&self) {
+        if !matches!(self.kind, Kind::Settings) && self.surf.shown.get() && self.surf.is_top() {
+            self.surf.raise();
+        }
+        if let Some(child) = &self.child { child.raise_chain(); }
+    }
     pub fn editing_set(&self, id: &str, key: &str) -> bool {
         self.page.as_deref() == Some(id) && (self.draft.is_some() && self.focus.as_deref() == Some(key)
             || matches!(&self.drag, Some((_, Act::PlugSlide(k))) if k == key))
@@ -1277,10 +1284,17 @@ impl App {
         if !self.away() && self.tray_drag_move(h, x, y) { return; }
         if h == self.dock.surf.hwnd.0 as isize { return self.dock_move(x, y); }
         if self.is_isle(h) { return self.island_move(x, y); }
-        if h == self.dock.sensor.hwnd.0 as isize { let v = self.cfg.dock_pos != 0; self.dock.mouse = Some((if v { y } else { x } as f32 / self.scale, if v { self.dock.surf.w } else { self.dock.surf.h } as f32 / self.scale)); self.dock.dirty = true; self.timer(T_LEAVE, 400); return; }
+        if h == self.dock.sensor.hwnd.0 as isize {
+            self.dock.mouse = Some(self.dock.sensor_pt(x, y));
+            self.dock.dirty = true;
+            self.ensure_topmost();
+            self.timer(T_LEAVE, 400);
+            return;
+        }
         if h == self.bar.sensor.hwnd.0 as isize {
             self.bar.mouse = true;
             self.bar.dirty = true;
+            self.ensure_topmost();
             self.timer(T_LEAVE, 400);
             return;
         }

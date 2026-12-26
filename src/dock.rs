@@ -311,11 +311,14 @@ impl Dock {
             DragAcceptFiles(surf.hwnd, true);
             for m in [WM_DROPFILES, 0x49] { let _ = ChangeWindowMessageFilterEx(surf.hwnd, m, MSGFLT_ALLOW, None); }
         }
-        Ok(Dock {
+        Ok(Self::with_surfaces(surf, sensor))
+    }
+    fn with_surfaces(surf: Surface, sensor: Surface) -> Dock {
+        Dock {
             order: vec![],
             surf, sensor, items: vec![], others: vec![], mouse: None, last_x: 0.0, amp: 0.0, hide: 0.0, dirty: true,
             bounce: HashMap::new(), drag: None, stay: None, carry: None, rects: vec![], plate: R::default(), last: Instant::now(), bin_full: false, icon: 48.0, gap: 6.0, armed: false, hover_mute: None, cover: None, sweep: Default::default(), spots: vec![], wheel: Instant::now(), last_click: None, blocked: false, duck: false, peek: false, pos: 0,
-        })
+        }
     }
     fn plate_h(c: &Opts) -> f32 { c.icon + PAD + FOOT + c.dock_h }
     /// 需要向系统申请保留的高度
@@ -371,6 +374,11 @@ impl Dock {
     fn dim(&self) -> (f32, f32) { let (w, h) = (self.surf.w as f32 / self.surf.scale, self.surf.h as f32 / self.surf.scale); if self.pos == 0 { (w, h) } else { (h, w) } }
     /// 窗口内的物理坐标 → 内部坐标
     pub fn pt(&self, x: i32, y: i32) -> (f32, f32) { let (x, y) = self.surf.to_logical(x, y); match self.pos { 0 => (x, y), 1 => (y, self.dim().1 - x), _ => (y, x) } }
+    /// 感应条只覆盖底板。先换到 Dock 窗口坐标，再把厚度方向固定在屏幕边缘。
+    pub fn sensor_pt(&self, x: i32, y: i32) -> (f32, f32) {
+        let (along, _) = self.pt(x + self.sensor.x - self.surf.x, y + self.sensor.y - self.surf.y);
+        (along, self.dim().1)
+    }
     /// 内部坐标的矩形 → 窗口内的逻辑坐标
     fn out(pos: u8, h: f32, r: R) -> R { match pos { 0 => r, 1 => R::new(h - r.y - r.h, r.x, r.h, r.w), _ => R::new(r.y, r.x, r.h, r.w) } }
 }
@@ -636,7 +644,10 @@ impl App {
         }
         let q = sensor_at(self.dock_area(), c.dock_pos);
         let s = &mut self.dock.sensor;
-        if s.shown.get() && (s.x, s.y, s.w, s.h) == q { return; }
+        if s.shown.get() && (s.x, s.y, s.w, s.h) == q {
+            if s.buried() { s.raise(); }
+            return;
+        }
         s.place(q.0, q.1, q.2, q.3);
         s.draw(&self.g, |g| g.fill(R::new(0.0, 0.0, 9999.0, 9999.0), 0.0, rgba(0, 0.02)));
     }
@@ -1643,6 +1654,22 @@ mod tests {
         assert_eq!(unread("(99+) Chat").as_deref(), Some("99+"));
         assert_eq!(unread("(草稿) a"), None);
         assert_eq!(unread("报告 (2)"), None);
+    }
+    #[test]
+    fn sensor_point_uses_dock_origin_and_edge() {
+        let surface = || Surface::bare(windows::core::w!("STATIC"), false, 1.5).unwrap();
+        let mut d = Dock::with_surfaces(surface(), surface());
+        for (pos, origin, size, sensor, point, expected) in [
+            (0, (-960, 900), (840, 180), (-840, 1077), (30, 1), (100.0, 120.0)),
+            (1, (-1920, -240), (210, 840), (-1920, -150), (2, 60), (100.0, 140.0)),
+            (2, (1710, 100), (210, 840), (1917, 250), (1, 30), (120.0, 140.0)),
+        ] {
+            d.pos = pos;
+            (d.surf.x, d.surf.y) = origin;
+            (d.surf.w, d.surf.h) = size;
+            (d.sensor.x, d.sensor.y) = sensor;
+            assert_eq!(d.sensor_pt(point.0, point.1), expected, "dock_pos={pos}");
+        }
     }
     #[test]
     fn sensor_within_the_plate() {

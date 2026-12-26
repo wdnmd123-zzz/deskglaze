@@ -704,6 +704,11 @@ pub struct Surface {
     base: std::cell::Cell<f32>,
 }
 
+/// Z 序可能在遍历中变化，限制步数以免重复绕圈。
+fn buried_by(above: impl Iterator<Item = (bool, u32)>) -> bool {
+    above.take(512).any(|(visible, style)| visible && style & WS_EX_TOPMOST.0 == 0)
+}
+
 impl Surface {
     /// 玻璃窗口，两种实现至多有一个
     fn under(&self) -> Option<HWND> { self.glass.as_ref().map(|g| g.hwnd).or(self.acrylic.as_ref().map(|a| a.hwnd)) }
@@ -721,6 +726,18 @@ impl Surface {
     }
     /// 改为贴着桌面：在所有窗口下面、桌面图标上面
     pub fn sink(&self) { self.normal(); self.deep.set(true); self.raise(); }
+    pub fn is_top(&self) -> bool { self.top.get() && !self.deep.get() }
+    /// 置顶标志还在，实际 Z 序却落到了可见的普通窗口后面。
+    pub fn buried(&self) -> bool {
+        if !self.shown.get() || !self.is_top() { return false; }
+        #[cfg(feature = "shot")]
+        if !crate::shot::SHOW.load(std::sync::atomic::Ordering::Relaxed) { return false; }
+        let mut cur = self.hwnd;
+        buried_by(std::iter::from_fn(|| unsafe {
+            cur = GetWindow(cur, GW_HWNDPREV).ok()?;
+            Some((IsWindowVisible(cur).as_bool(), GetWindowLongW(cur, GWL_EXSTYLE) as u32))
+        }))
+    }
     /// 按 Win+D 时桌面会升到最上面，把贴着它的窗口盖住：跟上去，仍旧在它前面一点点
     pub fn follow(&self) {
         if !self.deep.get() || !self.shown.get() { return; }
@@ -1232,6 +1249,34 @@ pub fn h(s: &str) -> HSTRING { HSTRING::from(s) }
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn buried_only_by_visible_normal_windows() {
+        let top = (true, WS_EX_TOPMOST.0 | WS_EX_TOOLWINDOW.0);
+        let hidden = (false, WS_EX_TOOLWINDOW.0);
+        let normal = (true, WS_EX_TOOLWINDOW.0);
+        assert!(!buried_by([top, hidden, top].into_iter()));
+        assert!(buried_by([top, hidden, normal].into_iter()));
+        assert!(buried_by(std::iter::repeat_n(top, 511).chain([normal])));
+        let mut steps = 0;
+        assert!(!buried_by(std::iter::repeat_with(|| {
+            steps += 1;
+            assert!(steps <= 512);
+            top
+        })));
+        assert_eq!(steps, 512);
+    }
+
+    #[test]
+    fn normal_and_desktop_surfaces_are_not_topmost() {
+        let s = Surface::bare(w!("STATIC"), false, 1.0).unwrap();
+        assert!(s.is_top());
+        assert!(!s.buried());
+        s.normal();
+        assert!(!s.is_top());
+        s.sink();
+        assert!(!s.is_top());
+    }
 
     #[test]
     fn laying() {

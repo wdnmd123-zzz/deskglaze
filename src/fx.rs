@@ -29,6 +29,7 @@ use windows::Win32::System::Com::*;
 use windows::Win32::System::WinRT::Direct3D11::*;
 use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
+use windows::Win32::UI::Input::Ime::ImmAssociateContextEx;
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON};
 use windows::Win32::UI::Input::{GetRawInputData, RegisterRawInputDevices, HRAWINPUT, RAWINPUTDEVICE, RAWINPUTHEADER, RIDEV_INPUTSINK, RIDEV_REMOVE, RID_INPUT};
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -1429,6 +1430,7 @@ impl Gpu {
             let (w, h) = (area.right - area.left, area.bottom - area.top);
             let ex = WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT | WS_EX_LAYERED;
             let hwnd = CreateWindowExW(ex, crate::GLASS_CLASS, PCWSTR::null(), WS_POPUP, area.left, area.top, w, h, None, None, None, None)?;
+            let _ = ImmAssociateContextEx(hwnd, Default::default(), 0);
             let on = BOOL::from(true);
             let _ = DwmSetWindowAttribute(hwnd, DWMWA_TRANSITIONS_FORCEDISABLED, &on as *const _ as _, 4);
             let make = || -> Result<_> {
@@ -1517,14 +1519,20 @@ impl Gpu {
     }
     /// 放到指定窗口之后（下方）；None 表示置顶
     fn show(&self, after: Option<HWND>) {
-        let z = after.unwrap_or(HWND_TOPMOST);
-        unsafe { let _ = SetWindowPos(self.hwnd, Some(z), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW); }
+        let f = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
+        unsafe {
+            // 从置顶切回普通层时，先单独退层，再按目标窗口定位。
+            if after.is_some() && GetWindowLongW(self.hwnd, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0 != 0 {
+                let _ = SetWindowPos(self.hwnd, Some(HWND_NOTOPMOST), 0, 0, 0, 0, f);
+            }
+            let _ = SetWindowPos(self.hwnd, Some(after.unwrap_or(HWND_TOPMOST)), 0, 0, 0, 0, f | SWP_SHOWWINDOW);
+        }
         self.up.set(true);
     }
     fn hide(&self) {
         if !self.up.replace(false) { return; }
         unsafe {
-            let _ = SetWindowPos(self.hwnd, Some(HWND_NOTOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_HIDEWINDOW);
+            let _ = SetWindowPos(self.hwnd, None, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER | SWP_HIDEWINDOW);
             // 清空，下次显示时不会闪出旧画面
             self.ctx.OMSetRenderTargets(Some(&[Some(self.rtv.clone())]), None);
             self.ctx.ClearRenderTargetView(&self.rtv, &[0.0; 4]);
