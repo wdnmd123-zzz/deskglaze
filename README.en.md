@@ -43,20 +43,20 @@ https://github.com/user-attachments/assets/f132726a-ed70-4f90-89b3-f9efb504036b
 
 ## ✨ Features
 
-- 🚢 **Dock**: magnification, running indicators, window previews, task progress and badges (optionally each app's own badge icon, animation included), recent files (jump lists), context menus, drag to reorder, drag in to pin, drag up to remove, drop files on an icon to open them, Recycle Bin; auto-hide always, only when a window is maximized or full screen, or only when a window covers the Dock
+- 🚢 **Dock**: magnification, running indicators, window previews (rest on one to see the full window), task progress and badges (optionally each app's own badge icon, animation included), recent files (jump lists), context menus (with End task), drag to reorder, hold an icon over another to group them and click the group to fan it out, drag in to pin, drag up to remove, drop files on an icon to open them, hold a drag over an icon to bring its window forward, Recycle Bin; auto-hide always, only when a window is maximized or full screen, or only when a window covers the Dock
 - 🎨 **Styles**: 4 materials and 15 presets; 12 color schemes (Nord, Catppuccin, Dracula, Gruvbox, Tokyo Night, Rosé Pine and more), each with a light and a dark version; light, dark, follow system or automatic at night; accent color, optionally taken from the wallpaper; monochrome, tinted or soft icons; running indicator style, borders, shadows and font; three slots for saving a complete setup
 - 💧 **Real liquid glass** (optional, off by default): the GPU refracts whatever is behind the glass in real time, with bent edges and slight color fringing; nothing is redrawn while the picture is unchanged
 - 🧭 **Layout presets**: macOS, Windows 11 / 10, classic taskbar, Ubuntu, GNOME, ChromeOS, elementary, Linux Mint, right-hand Dock, touch and compact. Switch with one click and go back any time
 - 🔍 **App panel**: Frequent / All / Alphabet / Category tabs, plus your own groups for files, folders and apps, search with full pinyin or initials, seven views (grid, list, full screen, start menu, split, compact list, spotlight search); icons can zoom, rise, bounce or just highlight on hover; lists apps only, without uninstallers, documents or URLs
-- 🪄 **Window animations**: genie effect when opening, closing, minimizing and restoring (on by default), and wobbly windows while dragging (off by default)
+- 🪄 **Animations**: panels, menus, settings and banners slide and fade in and out (on by default); genie effect when opening, closing, minimizing and restoring (on by default), sideways when the Dock is on the left or right, with a hidden Dock peeking out to catch the window, and wobbly windows while dragging (off by default)
 - 📏 **Top bar**: sits at the top, or at the bottom as a taskbar; start button, task icons, menus for the current app, tray icons, input method (with each one's own icon), battery, network, volume, clock (click it for a calendar with lunar dates and festivals, which can be turned off), virtual desktops; each tray icon can stay visible or go into the overflow, even when several belong to the same program (such as two WeChat accounts), with optional dragging in settings to reorder or move between the bar and overflow; the current user's picture and name can be shown at the top left (off by default); drag task icons and window buttons to reorder them; modules can be grouped into pills; it can hide while a window is maximized or full screen
 - 📊 **Resource monitor**: CPU (including every core), memory, GPU, network, disks, battery and the busiest apps; open it from the control center or the `sysmon` plugin. Nothing is sampled while it is closed
 - ⬇️ **Online updates**: asks GitHub for a new version every hour and reminds you at most once a day per version; nothing is downloaded or installed until you click. Falls back to mirrors when GitHub is unreachable, checks the SHA-256, and restores the old version if the new one does not start. Turn it off in Settings → System → 更新 (Updates)
 - 🖥️ **Multiple monitors**: every screen gets its own top bar and Dock, each with its own switch; a Dock lists only the windows on its screen by default; scaling, wallpaper and full screen are handled per screen. See Settings → System → Displays
 - 🗂️ **Virtual desktops**: the Dock and task icons list windows from every virtual desktop by default. Settings → Dock → What to show (Settings → Top bar when the Dock is off) can limit them to the current desktop (plus any window that is flashing for attention), like the system taskbar
 - 🖱️ **Hot corners**: rest the mouse in a screen corner to open the app panel, control center, notification center or task view, show the desktop, lock the screen and more (off by default)
-- 🎛️ **Control center**: Wi-Fi, Bluetooth, dark mode, brightness, volume and output device, media controls, battery details, resource use and more: 30 modules, with your choice of which to show and in what order. Click the Wi-Fi icon to turn it on or off, or the rest of the tile to pick a network and enter its password; it only scans while that panel is open
-- 🏝️ **Dynamic island**: provided by a plugin (install it from Settings → Plugins → Get plugins); shows several activities at once: music and lyrics (bars follow the actual sound, and the progress bar can be dragged), timers, stopwatch, download progress, microphone and camera use; when idle, two slots show the time, date, weather, CPU, memory or battery; it blends into the top bar when the bar has a background; or keep only a thin line at the top edge that expands when the pointer comes near; it also expands on hover when idle, with timers, recently copied text (kept in memory only) and a file shelf; plus alerts for volume, charging, low battery, headphones, network, Caps Lock and do not disturb, each with its own switch
+- 🎛️ **Control center**: Wi-Fi, Bluetooth, dark mode, brightness, volume and output device, media controls, battery details (including Bluetooth mice and headsets), resource use and more: 30 modules, with your choice of which to show and in what order. Click the Wi-Fi icon to turn it on or off, or the rest of the tile to pick a network and enter its password; it only scans while that panel is open
+- 🏝️ **Dynamic island**: provided by a plugin (install it from Settings → Plugins → Plugin store); shows several activities at once: music and lyrics (bars follow the actual sound, and the progress bar can be dragged), timers, stopwatch, download progress, microphone and camera use; when idle, two slots show the time, date, weather, CPU, memory or battery; it blends into the top bar when the bar has a background; or keep only a thin line at the top edge that expands when the pointer comes near; it also expands on hover when idle, with timers, recently copied text (kept in memory only) and a file shelf; plus alerts for volume, charging, low battery, headphones, network, Caps Lock and do not disturb, each with its own switch
 - 🔔 **Notifications**: banners and a separate notification center (stacked by app, expand, clear, mute per app); apps that send no system notifications, such as WeChat and Feishu, still get a "new message" alert when their icon blinks. Requires permission in Windows Settings → Privacy → Notifications; without it, system notifications keep working as usual
 - 🌍 **Languages**: English and Simplified Chinese; follows Windows by default, or pick one in Settings → System → Language. To add or adjust a translation, see `lang/en.ini`; a file with the same name in `%APPDATA%\DeskGlaze\lang\` overrides single lines
 - ⚙️ **Settings window**: resize it from any edge, minimize or maximize it; the search box at the top left (`Ctrl+F`) finds any setting and jumps to it; each plugin gets its own settings page
@@ -85,7 +85,7 @@ every=2
 menu=Task Manager | open=taskmgr.exe
 ```
 
-The program itself ships without plugins. The dynamic island, weather, lunar calendar, to-do list, network speed, system monitor, now playing, lyrics, quick links, Dock clock and more are available under Settings → Plugins → Get plugins, with one-click install and update. Any plugin that shows network speed lets you pick the network adapter on its settings page; by default it follows the one you are online with. The list comes live from the [plugin repository](https://github.com/perfree/deskglaze-plugins). If GitHub is slow, switch to jsDelivr, a proxy or your own proxy address; every file is checked against its SHA-256 and rejected if it does not match.
+The program itself ships without plugins. The dynamic island, weather, lunar calendar, to-do list, network speed, system monitor, now playing, lyrics, quick links, Dock clock and more are available under Settings → Plugins → Plugin store, with one-click install and update. Any plugin that shows network speed lets you pick the network adapter on its settings page; by default it follows the one you are online with. The list comes live from the [plugin repository](https://github.com/perfree/deskglaze-plugins). If GitHub is slow, switch to jsDelivr, a proxy or your own proxy address; every file is checked against its SHA-256 and rejected if it does not match.
 
 Plugins can also have their own panels: a script prints a few lines describing titles, lists, charts, buttons and a text box, and the app lays them out in the current theme.
 
@@ -99,7 +99,7 @@ For more, write a JS plugin. The engine is built in, clicks respond instantly, a
 
 Click the leftmost top bar icon and open DeskGlaze settings, or right-click an empty part of the Dock.
 
-- **Dock**: bottom, left, right or hidden; icon size, width, height, spacing, corner radius, margin, alignment, magnification, middle-click action; app button first or last; optional dimming of apps that are not running; pinned folders can list their contents on click; right-click an icon to change its image
+- **Dock**: bottom, left, right or hidden; icon size, width, height, spacing, corner radius, margin, alignment, magnification, middle-click action; app button first or last; optional dimming of apps that are not running; pinned folders can fan out their contents on click; right-click an icon to change its image
 - **Icons**: replace those of the Dock, app panel, Recycle Bin, system logo, control center and more; images named after an app in the icon folder are picked up automatically; icons can be unified into rounded squares
 - **Top bar color**: when transparent, text turns black or white to suit the wallpaper; when a window is maximized, the bar can stay the same (as on macOS), darken, match the window color or turn black
 - **Top bar**: drag each module left, center or right, or hide it, and drag to change the order; height, width, floating mode, corner radius, font size, time format, lunar date next to the time, bold text, number of tray icons; drag plugins in the top bar or the Dock to reorder them, or drag them under Settings → Plugins; actions for the scroll wheel and for double-clicking an empty area
@@ -133,29 +133,6 @@ cargo build --release
 ```
 
 The program is built to `target\release\deskglaze.exe`. Put it in one folder with `dist\恢复系统任务栏.cmd`, and it is ready to use.
-
-## ⚠️ Known limitations
-
-<details>
-<summary>Click to expand</summary>
-
-- By default, liquid glass edges refract the wallpaper only and windows are just blurred. Turn on “Real liquid glass” to refract windows too
-- Real liquid glass uses noticeably more memory (in one comparison, about 90 MB → 135–151 MB)
-- Whether the island's progress bar can be dragged depends on the player: QQ Music does not let the system seek, so there it is display only
-- The island's weather goes online only after you enter a city; the city name and its coordinates are sent to Open-Meteo
-- With multiple monitors, tray icons, the dynamic island, notification banners and the settings window appear on one screen only (you choose which): apps can look up just one position for a tray icon
-- Desktop WeChat, Feishu and similar apps draw their own popups instead of sending system notifications: when their icon blinks, the notification center can only record "new message" without the content, and their own popups still appear
-- Notification banners do not support buttons or quick replies; use the system notification center for those
-- While DeskGlaze shows its own banners, it turns off each app's "Show notification banners" switch in Windows Settings (only the ones that were on; notifications still reach the system notification center) and puts them back when you quit or turn the option off. After a crash the watchdog restores them, or run `deskglaze.exe --restore`
-- Clicking a notification: if the app put a link in it (QQ does), the link is opened, which takes you to that conversation; otherwise the app is opened
-- The genie effect covers windows controlled from the Dock and title bar buttons; shortcuts such as Alt+F4 and Win+D, and windows with their own transparency, keep the system animation
-- When the Win key opens the app panel, it still opens the Start menu while a window running as administrator is in front: Windows does not let normal programs intercept its keys
-- Only programs with a traditional menu bar can show their own menus in the top bar; others get generic Edit and Window menus
-- Minimizing, maximizing, restoring and closing windows that run as administrator requires “Allow control of administrator windows”. Their menus in the top bar still do not work. The feature places a helper in `Program Files\DeskGlaze` and registers a scheduled task; to remove it, turn the setting off, then click “Remove administrator helper”. Standard (non-administrator) accounts are not supported
-- Explorer keeps running (the desktop and file management need it), so its memory use does not go away
-- The tray, progress bars, jump lists, notification detection and notification links rely on undocumented system behavior and may need updates after major Windows releases
-
-</details>
 
 ## 💖 Acknowledgements
 

@@ -50,15 +50,18 @@ pub fn send(op: Op, h: isize) {
     }
 }
 
+/// 用「以管理员身份运行」单独提权了，资源管理器等仍是普通权限。UAC 关掉时大家权限一样，不算
+pub fn raised() -> bool { elevation() == Some(TokenElevationTypeFull) }
 /// 只有「管理员账户 + 未提权」才需要助手：已提权时用不上，标准账户提权后是另一个用户
-fn useful() -> bool {
+fn useful() -> bool { elevation() == Some(TokenElevationTypeLimited) }
+fn elevation() -> Option<TOKEN_ELEVATION_TYPE> {
     unsafe {
         let mut t = HANDLE::default();
-        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut t).is_err() { return false; }
+        OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut t).ok()?;
         let (mut k, mut n) = (TOKEN_ELEVATION_TYPE::default(), 0);
         let r = GetTokenInformation(t, TokenElevationType, Some(&mut k as *mut _ as _), size_of_val(&k) as u32, &mut n);
         let _ = CloseHandle(t);
-        r.is_ok() && k == TokenElevationTypeLimited
+        r.ok().map(|_| k)
     }
 }
 

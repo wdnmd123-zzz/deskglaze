@@ -332,6 +332,14 @@ fn native<'js>(c: &Ctx<'js>, s: &Share) -> rquickjs::Result<Object<'js>> {
         q.borrow_mut().say("results", &format!(",\"n\":{n},\"list\":{v}"));
         Ok(())
     })?)?;
+    let q = s.clone();
+    o.set("layer", Function::new(c.clone(), move |c: Ctx<'js>, name: String, v: String| -> rquickjs::Result<()> {
+        let mut q = q.borrow_mut();
+        if !q.may("layer") { return Err(oops(&c, &(tr("没有权限，请在 plugin.ini 里写上 permissions=", "Permission denied. Add to plugin.ini: permissions=") + "layer"))); }
+        if v.len() > PUT { return Err(oops(&c, &tr("内容超过 256 KB", "Content is larger than 256 KB"))); }
+        q.say("layer", &format!(",\"name\":{},\"v\":{v}", quote(&cut(&name, 40))));
+        Ok(())
+    })?)?;
     // 先取文字再借用：取的时候可能运行脚本里的 getter
     let q = s.clone();
     o.set("fail", Function::new(c.clone(), move |v: Value<'js>| { let t = explain(&v); q.borrow_mut().fail(&t); })?)?;
@@ -390,6 +398,7 @@ const call = f => new Promise((ok, no) => { const id = ++seq; f(id); calls.set(i
 const desk = {
   lang: i.lang, dark: !!i.dark, api: i.api, settings: Object.assign({}, i.sets),
   bar: v => put(0, v), sub: v => put(1, text(v)), menu: v => list(2, v), panel: v => list(3, v), island: v => put(4, v), control: v => put(5, v),
+  layer: (name, v) => n.layer(S(name), stringify(v ?? null)),
   notify: v => { if (typeof v !== 'object' || !v) v = { title: v }; n.notify(text(v.title), text(v.sub), text(v.icon)); },
   open: (t, a) => n.open(text(t), text(a)),
   on(name, fn) {
@@ -580,6 +589,16 @@ mod tests {
         assert_eq!(t.send(r#"{"t":"event","id":"a","name":"set","data":{"a":"9"}}"#), r#"{"t":"out","id":"a","sub":"9"}"#);
         // 坏的消息、不存在的插件不影响什么；卸载后没有反应
         assert_eq!(t.send("{坏") + &t.act("b", "x") + &t.send(r#"{"t":"unload","id":"a"}"#) + &t.act("a", "x"), "");
+    }
+    #[test]
+    fn layers() {
+        let mut t = T::new("layers");
+        let src = "desk.on('space', s => { desk.layer('p', { x: s.w, draw: ['a', 'b'] }); desk.layer('p', null); });";
+        t.load("a", src, "\"layer\"");
+        let go = |id: &str| format!(r#"{{"t":"event","id":"{id}","name":"space","data":{{"w":9}}}}"#);
+        assert_eq!(t.send(&go("a")), "{\"t\":\"layer\",\"id\":\"a\",\"name\":\"p\",\"v\":{\"x\":9,\"draw\":[\"a\",\"b\"]}}\n{\"t\":\"layer\",\"id\":\"a\",\"name\":\"p\",\"v\":null}");
+        t.load("b", src, "");
+        assert!(t.send(&go("b")).contains("permissions=layer"));
     }
     #[test]
     fn errors() {

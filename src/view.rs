@@ -156,7 +156,7 @@ impl View {
         })
     }
     fn has(&self, h: isize) -> bool {
-        [&self.bar.surf, &self.dock.surf, &self.dock.sensor].into_iter().any(|s| s.hwnd.0 as isize == h)
+        [&self.bar.surf, &self.bar.sensor, &self.dock.surf, &self.dock.sensor].into_iter().any(|s| s.hwnd.0 as isize == h)
             || [&self.pop, &self.sub].into_iter().flatten().any(|p| p.has_hwnd(h))
     }
     fn is(&self, i: &Info) -> bool { self.id == i.id && self.mon == i.mon && self.screen == i.rect && self.scale == i.scale }

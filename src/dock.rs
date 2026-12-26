@@ -11,11 +11,43 @@ use std::collections::HashMap;
 use std::time::Instant;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
-pub enum K { Apps, App, Sep, Bin, Plug, Prefs }
+pub enum K { Apps, App, Sep, Bin, Plug, Prefs, /** 几个图标叠成的一组，成员在 kids 里 */ Group }
 
 #[derive(Clone, Debug)]
-pub struct Item { pub k: K, pub key: String, pub name: String, pub target: String, pub args: String, pub icon: String, pub pinned: bool, pub wins: Vec<isize>, pub exe: String, pub aumid: String, pub tray: bool }
+pub struct Item { pub k: K, pub key: String, pub name: String, pub target: String, pub args: String, pub icon: String, pub pinned: bool, pub wins: Vec<isize>, pub exe: String, pub aumid: String, pub tray: bool, /** 属于哪个分组，空的是单独一个 */ pub group: String, pub kids: Vec<Item> }
+
+/// 逐个应用看：分组里的也算
+pub fn flat(v: &[Item]) -> impl Iterator<Item = &Item> { v.iter().flat_map(|i| if i.k == K::Group { &i.kids[..] } else { std::slice::from_ref(i) }) }
+pub fn flat_mut(v: &mut [Item]) -> impl Iterator<Item = &mut Item> { v.iter_mut().flat_map(|i| if i.k == K::Group { &mut i.kids[..] } else { std::slice::from_mut(i) }) }
+fn unfold(v: Vec<Item>) -> Vec<Item> { v.into_iter().flat_map(|i| if i.k == K::Group { i.kids } else { vec![i] }).collect() }
+/// 同组的收成一个，排在第一个成员的位置；只剩一个成员的组就此解散
+fn fold(v: Vec<Item>) -> Vec<Item> {
+    let mut o: Vec<Item> = vec![];
+    for i in v {
+        if i.k != K::App || !i.pinned || i.group.is_empty() { o.push(i); continue; }
+        match o.iter_mut().find(|g| g.k == K::Group && g.group == i.group) { Some(g) => g.kids.push(i), None => o.push(Item::pack(vec![i])) }
+    }
+    o.into_iter().map(|g| if g.k == K::Group { Item::pack(g.kids) } else { g }).map(|mut g| if g.k == K::Group && g.kids.len() == 1 { Item { group: String::new(), ..g.kids.remove(0) } } else { g }).collect()
+}
+/// 没用过的分组编号
+fn new_group(v: &[Item]) -> String { (1..).map(|n| n.to_string()).find(|n| !flat(v).any(|i| i.group == *n)).unwrap() }
+/// a 拖到 b 上能不能合成一组
+fn joins(a: &Item, b: &Item) -> bool {
+    let ok = |i: &Item| i.k == K::App && !i.target.is_empty() && (i.pinned || i.can_open());
+    a.key != b.key && ok(a) && (b.k == K::Group || ok(b))
+}
+/// 能互相换位置的归为一类
+fn class(k: K) -> u8 { match k { K::App | K::Group => 1, K::Plug => 2, _ => 0 } }
+
 impl Item {
+    /// 把几个应用叠成一组；窗口、托盘状态是大家的总和
+    pub fn pack(kids: Vec<Item>) -> Item {
+        let id = kids.first().map(|i| i.group.clone()).unwrap_or_default();
+        let name = kids.iter().map(|i| i.name.as_str()).collect::<Vec<_>>().join(" · ");
+        Item { k: K::Group, key: format!("#group:{id}"), name, target: String::new(), args: String::new(), icon: String::new(), pinned: true, wins: kids.iter().flat_map(|i| i.wins.clone()).collect(), exe: String::new(), aumid: String::new(), tray: kids.iter().any(|i| i.tray), group: id, kids }
+    }
+    /// 分组里窗口 h 所属的那个应用；不是分组就是自己
+    pub fn of(&self, h: isize) -> &Item { self.kids.iter().find(|i| i.wins.contains(&h)).unwrap_or(self) }
     /// 固定的本地文件夹（网络路径不查，免得卡住）
     /// 目标是 Java / Python 的，图标和身份都要看窗口
     pub fn hosted(&self) -> bool { self.key.contains('|') && tasks::host(&self.target).is_some() }
@@ -58,7 +90,12 @@ pub fn cursor_pt() -> (i32, i32) {
     (p.x, p.y)
 }
 
-fn live_cursor() -> bool {
+/// 主键还按着没有；左右键互换时是右键
+pub fn button_down() -> bool {
+    use windows::Win32::UI::Input::KeyboardAndMouse::*;
+    unsafe { GetAsyncKeyState(if GetSystemMetrics(SM_SWAPBUTTON) != 0 { VK_RBUTTON } else { VK_LBUTTON }.0 as i32) < 0 }
+}
+pub fn live_cursor() -> bool {
     #[cfg(feature = "shot")]
     { crate::shot::SHOW.load(std::sync::atomic::Ordering::Relaxed) }
     #[cfg(not(feature = "shot"))]
@@ -176,7 +213,15 @@ pub fn should_focus_launched(
         && cur_fg == fg_at_launch
 }
 
-pub struct Drag { pub key: String, start: (f32, f32), pos: (f32, f32), on: bool }
+pub struct Drag {
+    pub key: String, start: (f32, f32), pos: (f32, f32), on: bool,
+    /// 正停在哪一项的正中；停够了变成 merge：此时松手就合成一组
+    over: Option<String>, merge: Option<String>,
+    /// 从展开的分组里拖出来的：放在 Dock 外面不算移除
+    kept: bool,
+}
+/// 停多久算要合成一组（毫秒）
+const MERGE: u32 = 160;
 
 pub struct Dock {
     pub surf: Surface,
@@ -190,7 +235,7 @@ pub struct Dock {
     pub mouse: Option<(f32, f32)>,
     last_x: f32,
     amp: f32,
-    hide: f32,
+    pub hide: f32,
     pub dirty: bool,
     bounce: HashMap<String, Instant>,
     pub drag: Option<Drag>,
@@ -216,6 +261,10 @@ pub struct Dock {
     last_click: Option<(String, ClickKind, Instant)>,
     /// 有窗口挡在 Dock 的位置上
     pub blocked: bool,
+    /// 开始菜单压在上面，先收起
+    pub duck: bool,
+    /// 有窗口正往图标里收：收起着的先探出来接
+    pub peek: bool,
     /// 0 底边 1 左 2 右。内部一律按「底边」计算，落笔和取鼠标坐标时再转
     pos: u8,
 }
@@ -253,15 +302,17 @@ impl Spot {
 
 impl Dock {
     pub fn new(g: &Gfx, scale: f32) -> windows::core::Result<Dock> {
-        let surf = Surface::new(g, SURF_CLASS, false, scale)?;
+        let (surf, sensor) = (Surface::new(g, SURF_CLASS, false, scale)?, Surface::bare(SURF_CLASS, false, scale)?);
+        crate::drop::watch(surf.hwnd, true);
+        crate::drop::watch(sensor.hwnd, false);
         unsafe {
             DragAcceptFiles(surf.hwnd, true);
             for m in [WM_DROPFILES, 0x49] { let _ = ChangeWindowMessageFilterEx(surf.hwnd, m, MSGFLT_ALLOW, None); }
         }
         Ok(Dock {
             order: vec![],
-            surf, sensor: Surface::bare(SURF_CLASS, false, scale)?, items: vec![], others: vec![], mouse: None, last_x: 0.0, amp: 0.0, hide: 0.0, dirty: true,
-            bounce: HashMap::new(), drag: None, carry: None, rects: vec![], plate: R::default(), last: Instant::now(), bin_full: false, icon: 48.0, gap: 6.0, armed: false, hover_mute: None, cover: None, sweep: Default::default(), spots: vec![], wheel: Instant::now(), last_click: None, blocked: false, pos: 0,
+            surf, sensor, items: vec![], others: vec![], mouse: None, last_x: 0.0, amp: 0.0, hide: 0.0, dirty: true,
+            bounce: HashMap::new(), drag: None, carry: None, rects: vec![], plate: R::default(), last: Instant::now(), bin_full: false, icon: 48.0, gap: 6.0, armed: false, hover_mute: None, cover: None, sweep: Default::default(), spots: vec![], wheel: Instant::now(), last_click: None, blocked: false, duck: false, peek: false, pos: 0,
         })
     }
     fn plate_h(c: &Opts) -> f32 { c.icon + PAD + FOOT + c.dock_h }
@@ -274,11 +325,13 @@ impl Dock {
 
     /// 自动隐藏，已经完全收起
     pub fn hidden(&self) -> bool { self.hide > 0.98 }
+    /// 完全露在外面，没有收起也不在半路
+    pub fn risen(&self) -> bool { self.hide < 0.02 }
     pub fn moving(&self, c: &Opts) -> bool {
-        self.amp != self.amp_to(c) || self.hide != self.hide_to(c) || !self.bounce.is_empty() || self.carry.as_ref().is_some_and(|c| c.moving())
+        self.drag.as_ref().is_some_and(|d| d.on && live_cursor() && (d.kept || !button_down())) || self.amp != self.amp_to(c) || self.hide != self.hide_to(c) || !self.bounce.is_empty() || self.carry.as_ref().is_some_and(|c| c.moving())
     }
     fn amp_to(&self, c: &Opts) -> f32 { if c.magnify && self.mouse.is_some() && self.drag.as_ref().is_none_or(|d| !d.on) { 1.0 } else { 0.0 } }
-    fn hide_to(&self, c: &Opts) -> f32 { if c.autohide && (c.hide_when == 0 || self.blocked) && self.mouse.is_none() && self.drag.is_none() { 1.0 } else { 0.0 } }
+    fn hide_to(&self, c: &Opts) -> f32 { if c.autohide && self.drag.is_none() && (self.duck || (c.hide_when == 0 || self.blocked) && self.mouse.is_none() && !self.peek) { 1.0 } else { 0.0 } }
 
     pub fn step(&mut self, c: &Opts) {
         let dt = self.last.elapsed().as_secs_f32().min(0.05);
@@ -341,19 +394,12 @@ pub fn magnify(sizes: &[f32], mx: f32, amp: f32, mag: f32, range: f32) -> (Vec<f
 }
 
 /// 固定的文件夹里有什么：文件夹在前，其余最近改过的在前
-fn folder_menu(dir: &str) -> Vec<crate::popup::Mi> {
+pub fn listing(dir: &str) -> (Vec<(bool, String, String)>, usize) {
     use std::os::windows::fs::MetadataExt;
     let mut v: Vec<_> = std::fs::read_dir(dir).into_iter().flatten().flatten().take(2000).filter_map(|e| { let m = e.metadata().ok()?; (m.file_attributes() & 6 == 0).then(|| (!m.is_dir(), std::cmp::Reverse(m.last_write_time()), e.file_name().to_string_lossy().to_string(), e.path())) }).collect();
     v.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
     let n = v.len();
-    let mut o: Vec<_> = v.into_iter().take(16).map(|(file, _, name, p)| {
-        let short: String = if name.chars().count() > 34 { name.chars().take(33).chain(['…']).collect() } else { name };
-        popup::mi(&short, Act::Launch(p.to_string_lossy().into(), String::new())).hint(if file { "" } else { "›" })
-    }).collect();
-    if n == 0 { o.push(popup::mi(t!("dock.folder.empty"), Act::None)); }
-    o.push(popup::sep());
-    o.push(popup::mi(&if n > 16 { t!("dock.folder.more", n - 16) } else { t!("dock.folder.open").into() }, Act::Launch(dir.into(), String::new())));
-    o
+    (v.into_iter().take(32).map(|(file, _, name, p)| (file, name, p.to_string_lossy().into())).collect(), n)
 }
 
 /// 标题里的未读数，如「(12) 收件箱」
@@ -397,16 +443,17 @@ impl App {
         let tray_live = tray::live_entries();
         self.each(|a| a.sync_one(&tray_live));
         // 释放已关闭应用的图标；各屏的 Dock 共用一份缓存，都用不到的才释放。在别的虚拟桌面上的留着，切过去时不用重新读
-        let live: Vec<String> = self.rest.iter().map(|v| &v.dock).chain([&self.dock]).flat_map(|d| d.items.iter().chain(&d.others).map(|i| i.icon_key().into_owned())).collect();
+        let live: Vec<String> = self.rest.iter().map(|v| &v.dock).chain([&self.dock]).flat_map(|d| flat(&d.items).chain(&d.others).map(|i| i.icon_key().into_owned())).collect();
         let store = self.on_pop(|a| a.panel_id().is_some()) || self.home(|a| a.prefs_mut().is_some_and(|p| p.page.as_deref() == Some(crate::store::PAGE) || p.tab == crate::settings::PLUG));
-        self.icons.retain(|k| k.starts_with("bin:") || store && k.starts_with(crate::app::PIC) || live.iter().any(|l| l == k));
+        let isle = self.live_pics();
+        self.icons.retain(|k| k.starts_with("bin:") || self.icons.pic_used(k, &isle) || store && k.starts_with(crate::app::PIC) || live.iter().any(|l| l == k));
     }
     /// 托盘图标增减时只同步固定项的后台托盘态，避免闪烁/提示更新引起整栏重排
     pub fn sync_tray_dock(&mut self) {
         let tray_live = tray::live_entries();
         self.each(|a| {
             let mut hit = false;
-            for i in a.dock.items.iter_mut().filter(|i| i.k == K::App && i.pinned && i.wins.is_empty() && !i.folder()) {
+            for i in flat_mut(&mut a.dock.items).filter(|i| i.k == K::App && i.pinned && i.wins.is_empty() && !i.folder()) {
                 let matched = (!a.wins.iter().any(|w| w.key == i.key))
                     .then(|| tray_live.iter().find(|(e, am)| tray::matches_key(&i.key, e, am)))
                     .flatten();
@@ -427,15 +474,15 @@ impl App {
         });
     }
     fn sync_one(&mut self, tray_live: &[(String, String)]) {
-        let mut old = std::mem::take(&mut self.dock.items);
+        let mut old = unfold(std::mem::take(&mut self.dock.items));
         let mut order = keep_order(&self.dock.order, &old.iter().filter(|i| i.k == K::App).map(|i| i.key.as_str()).collect::<Vec<_>>());
         old.append(&mut self.dock.others);
-        let mk = |k, name: &str, key: &str| Item { k, key: key.into(), name: name.into(), target: String::new(), args: String::new(), icon: String::new(), pinned: true, wins: vec![], exe: String::new(), aumid: String::new(), tray: false };
+        let mk = |k, name: &str, key: &str| Item { k, key: key.into(), name: name.into(), target: String::new(), args: String::new(), icon: String::new(), pinned: true, wins: vec![], exe: String::new(), aumid: String::new(), tray: false, group: String::new(), kids: vec![] };
         let mut v = vec![];
         if self.cfg.apps_button { v.push(mk(K::Apps, t!("dock.apps"), "#apps")); }
         for p in &self.cfg.pins {
             let key = old.iter().find(|i| i.k == K::App && i.target == p.target && i.args == p.args).map(|i| i.key.clone()).unwrap_or_else(|| tasks::pin_key(&p.target, &p.args));
-            v.push(Item { target: p.target.clone(), args: p.args.clone(), icon: p.icon.clone(), ..mk(K::App, &p.name, &key) });
+            v.push(Item { target: p.target.clone(), args: p.args.clone(), icon: p.icon.clone(), group: p.group.clone(), ..mk(K::App, &p.name, &key) });
         }
         let (mut running, mut others) = (vec![], vec![]);
         // 别的虚拟桌面上的放到最后看：这边一个窗口都没有的应用才归到 others
@@ -450,7 +497,7 @@ impl App {
                     let name = old.iter().find(|i| i.key == w.key).map(|i| i.name.clone())
                         .or_else(|| if w.key.contains('|') { Some(w.title.clone()) } else { tasks::display_name(&target) })
                         .filter(|s| !s.is_empty()).unwrap_or_else(|| w.title.clone());
-                    (if w.away { &mut others } else { &mut running }).push(Item { k: K::App, key: w.key.clone(), name, target, args: w.open.1.clone(), icon: String::new(), pinned: false, wins: vec![w.hwnd], exe: w.exe.clone(), aumid: w.aumid.clone(), tray: false });
+                    (if w.away { &mut others } else { &mut running }).push(Item { k: K::App, key: w.key.clone(), name, target, args: w.open.1.clone(), icon: String::new(), pinned: false, wins: vec![w.hwnd], exe: w.exe.clone(), aumid: w.aumid.clone(), tray: false, group: String::new(), kids: vec![] });
                 }
             }
         }
@@ -490,6 +537,8 @@ impl App {
             if let Some(f) = self.cfg.image(&i.key).or_else(|| self.cfg.image(&i.target)).or_else(|| self.pack.get(&i.name.to_lowercase()).or_else(|| self.pack.get(&stem)).map(String::as_str)) { i.icon = f.into(); }
         }
         if self.cfg.apps_end && v.first().is_some_and(|i| i.k == K::Apps) { let a = v.remove(0); if v.first().is_some_and(|i| i.k == K::Sep) { v.remove(0); } v.push(a); }
+        // 只有任务栏时没有地方展开，照旧一个个列出
+        if self.cfg.dock_on() { v = fold(v); }
         (self.dock.items, self.dock.others) = (v, others);
         self.layout_dock();
     }
@@ -639,11 +688,13 @@ impl App {
         let icon_px = ((c.icon * if c.magnify { c.mag_scale } else { 1.0 }) * self.max_scale()).ceil().max(64.0) as i32;
         let imgs: Vec<_> = self.dock.items.iter().map(|i| match i.k {
             K::App => self.icons.get(&i.icon_key(), if i.icon.is_empty() { &i.target } else { &i.icon }, i.wins.first().copied().unwrap_or(0), icon_px),
+            K::Group => None,
             K::Bin => self.builtin(if self.dock.bin_full { "#bin1" } else { "#bin" }).or_else(|| { let t = if self.dock.bin_full { "bin:1" } else { "bin:0" }; self.icons.get(t, t, 0, icon_px) }),
             K::Apps => self.builtin("#apps"),
             K::Prefs => self.builtin("#prefs"),
             _ => None,
         }).collect();
+        let minis: HashMap<usize, Vec<_>> = self.dock.items.iter().enumerate().filter(|i| i.1.k == K::Group).map(|(i, it)| (i, self.minis(it, icon_px))).collect();
         if self.plugins.at(plugin::Place::Dock).any(|p| p.cover) {
             let d = &mut self.dock;
             if media::get(|n| if d.cover.as_ref().map(|c| c.0) != Some(n.rev) { d.cover = Some((n.rev, n.cover.as_ref().and_then(|(k, px)| self.g.bitmap(*k, px)))); }).is_none() { d.cover = None; }
@@ -680,11 +731,18 @@ impl App {
                 let mut op = if c.dim && it.k == K::App && it.wins.is_empty() && !it.tray && !it.folder() { 0.5 } else { 1.0 };
                 if c.hover_box && !c.magnify && hover == Some(i) { g.fill(out(r.inset(-3.0)), c.icon * 0.26, g.hover()); }
                 if let Some((_, q, up)) = held.filter(|h| h.0 == i) { r = q; op *= 1.0 - 0.25 * up; }
+                // 松手就和它合成一组
+                if drag.as_ref().is_some_and(|d| d.merge.as_ref() == Some(&it.key)) {
+                    let q = out(r.inset(-5.0));
+                    g.fill(q, c.icon * 0.28, g.hover());
+                    g.stroke(q.inset(0.6), c.icon * 0.28, g.accent, 1.6);
+                }
                 let cx = r.x + r.w / 2.0;
                 let r = out(r);
                 if let (K::Apps | K::Prefs, Some(b)) = (it.k, &imgs[i]) { g.image(b, r, op); }
                 else if it.k == K::Apps { apps_icon(g, r); }
                 else if it.k == K::Prefs { prefs_icon(g, r); }
+                else if let Some(v) = minis.get(&i) { tile(g, r, v, op); }
                 else if it.k == K::Plug { if let Some(p) = plugins.iter().find(|p| p.id == it.target) { widget(g, r, p, cover.as_ref().and_then(|c| c.1.as_ref())); } }
                 else if let Some(b) = &imgs[i] { g.image(b, r, op); }
                 else {
@@ -722,7 +780,7 @@ impl App {
                     let (exe, aumid) = wins.iter().find(|w| w.hwnd == *h).map_or((&it.exe, &it.aumid), |w| (&w.exe, &w.aumid));
                     overlay_is_badge(exe, aumid)
                 };
-                let dot = it.wins.iter().any(|h| flash.contains(h) || own.is_none() && badge(h)) || crate::notify::waiting(&it.exe);
+                let dot = it.wins.iter().any(|h| flash.contains(h) || own.is_none() && badge(h)) || crate::notify::waiting(&it.exe) || it.kids.iter().any(|k| crate::notify::waiting(&k.exe));
                 if n.is_some() || dot {
                     let bh = (r.h * 0.34).clamp(13.0, 22.0);
                     let t = n.unwrap_or_default();
@@ -735,7 +793,7 @@ impl App {
             }
             // 名称气泡
             let tip = match drag.as_ref().filter(|d| d.on) {
-                Some(d) if d.pos.1 < py - 24.0 => items.iter().position(|i| i.key == d.key && i.pinned && i.k == K::App).map(|i| (i, t!("dock.remove").to_string())),
+                Some(d) if d.pos.1 < py - 24.0 => items.iter().position(|i| i.key == d.key && i.pinned && !d.kept && matches!(i.k, K::App | K::Group)).map(|i| (i, t!("dock.remove").to_string())),
                 Some(_) => None,
                 None => hover.filter(|_| !menu_open && c.labels).map(|i| (i, items[i].name.clone())),
             };
@@ -842,7 +900,8 @@ impl App {
             },
         };
         let Some(i) = i else { return };
-        let it = &self.dock.items[i];
+        // 任务栏上单独的窗口按钮：看它自己的应用，不是整组
+        let it = match &self.bar.hover { Some(Hit::Win(w)) => self.dock.items[i].of(*w), _ => &self.dock.items[i] };
         if let Some((mkey, mpt)) = &self.dock.hover_mute {
             let dist = if live { let pt = cursor_pt(); (pt.0 - mpt.0).abs() + (pt.1 - mpt.1).abs() } else { MUTE_MOVE_PX };
             if it.key == *mkey || dist < MUTE_MOVE_PX { return; }
@@ -874,15 +933,90 @@ impl App {
     fn reorder(&mut self) {
         let Some(d) = &self.dock.drag else { return };
         let Some(from) = self.dock.items.iter().position(|i| i.key == d.key) else { return };
-        if d.pos.1 < self.dock.top() - 30.0 { return; }
         // 只在同一区段内交换；未固定的应用拖进固定区即固定
-        let to = self.dock.rects.iter().position(|r| d.pos.0 >= r.x && d.pos.0 < r.x + r.w);
-        if let Some(to) = to { self.shift_item(from, to); }
+        // 应用按图标的中心算：抓着边角拖时，看着对准了就是对准了
+        let x = self.dock.carry.as_ref().filter(|_| class(self.dock.items[from].k) == 1).and_then(|k| self.dock.rects.get(from).map(|q| k.want(*q).0 + q.w / 2.0)).unwrap_or(d.pos.0);
+        let lit = d.merge.clone();
+        let to = if d.pos.1 < self.dock.top() - 30.0 { None } else { self.dock.rects.iter().position(|r| x >= r.x && x < r.x + r.w) };
+        let mut over = None;
+        if let Some(to) = to {
+            let r = self.dock.rects[to];
+            match aim((x - r.x) / r.w, to > from, joins(&self.dock.items[from], &self.dock.items[to]), lit.as_ref() == Some(&self.dock.items[to].key)) {
+                Aim::Swap => self.shift_item(from, to),
+                Aim::Join => over = Some(self.dock.items[to].key.clone()),
+                Aim::Wait => {}
+            }
+        }
+        let Some(d) = &mut self.dock.drag else { return };
+        if d.over == over { return; }
+        (d.merge, d.over) = (None, over);
+        if d.over.is_some() { self.timer(T_MERGE, MERGE); } else { self.untimer(T_MERGE); }
+    }
+    /// 在别的图标正中停够了
+    pub fn merge_due(&mut self) {
+        if let Some(d) = &mut self.dock.drag { if d.on && d.over.is_some() { d.merge = d.over.clone(); self.dock.dirty = true; } }
+    }
+    /// 把 from 并进 to：to 是分组就加进去，是应用就两个合成新的一组
+    fn join(&mut self, from: &str, to: &str) {
+        let v = &mut self.dock.items;
+        let Some(a) = v.iter().position(|i| i.key == from) else { return };
+        let Some(t) = v.iter().find(|i| i.key == to) else { return };
+        if !joins(&v[a], t) { return; }
+        let id = if t.k == K::Group { t.group.clone() } else { new_group(v) };
+        let it = Item { pinned: true, group: id.clone(), ..v.remove(a) };
+        let Some(b) = v.iter().position(|i| i.key == to) else { return };
+        let mut kids = if v[b].k == K::Group { std::mem::take(&mut v[b].kids) } else { vec![Item { pinned: true, group: id, ..v[b].clone() }] };
+        kids.push(it);
+        v[b] = Item::pack(kids);
+        self.dock.carry = None;
+    }
+    /// 从展开的分组里拖出一个：它离开分组，接着在 Dock 上拖
+    pub fn fan_pull(&mut self, key: &str) {
+        // 按着的鼠标直接转交给 Dock，中间不能放开：放开过再抢，移到 Dock 外面以后就收不到松手了
+        unsafe { SetCapture(self.dock.surf.hwnd); }
+        self.close_pop();
+        let Some(g) = self.dock.items.iter().position(|i| i.kids.iter().any(|k| k.key == key)) else { unsafe { let _ = ReleaseCapture(); } return };
+        let mut kids = std::mem::take(&mut self.dock.items[g].kids);
+        let Some(k) = kids.iter().position(|k| k.key == key) else { return };
+        let it = Item { group: String::new(), ..kids.remove(k) };
+        self.dock.items[g] = Item::pack(kids);
+        self.dock.items.insert(g + 1, it);
+        self.dock.items = fold(unfold(std::mem::take(&mut self.dock.items)));
+        // 途中有窗口开关会按配置重排，先记下来
+        self.save_pins();
+        self.layout_dock();
+        self.draw_dock();
+        let c = cursor_pt();
+        let p = self.dock.pt(c.0 - self.dock.surf.x, c.1 - self.dock.surf.y);
+        self.dock.mouse = Some(p);
+        self.dock.drag = Some(Drag { key: key.into(), start: p, pos: p, on: true, over: None, merge: None, kept: true });
+        self.dock.carry = Some(Carry::new(key, p).center());
+        self.dock.dirty = true;
+        self.reorder();
+    }
+    /// 拖着图标时每帧核对一次真正的鼠标：系统漏给了移动、松手的消息，图标也不会粘在鼠标上
+    pub fn drag_check(&mut self) {
+        let Some(d) = self.dock.drag.as_ref().filter(|d| d.on && live_cursor()) else { return };
+        let c = cursor_pt();
+        let (x, y) = (c.0 - self.dock.surf.x, c.1 - self.dock.surf.y);
+        if !button_down() { return self.dock_up(0, x, y); }
+        let p = self.dock.pt(x, y);
+        if (p.0 - d.pos.0).abs() + (p.1 - d.pos.1).abs() > 1.0 { self.dock_move(x, y); }
+    }
+    /// 解散分组，或者（给的是组里的应用时）把它移出来
+    pub fn ungroup(&mut self, key: &str) {
+        for i in self.dock.items.iter_mut().filter(|i| i.k == K::Group) {
+            let all = i.key == key;
+            for k in i.kids.iter_mut().filter(|k| all || k.key == key) { k.group.clear(); }
+        }
+        self.save_pins();
+        self.cfg.save();
+        self.sync_dock();
     }
     /// 把一项挪到另一项的位置
     pub fn shift_item(&mut self, from: usize, to: usize) {
         let k = self.dock.items[from].k;
-        if to == from || self.dock.items[to].k != k || !matches!(k, K::App | K::Plug) { return; }
+        if to == from || class(self.dock.items[to].k) != class(k) || class(k) == 0 { return; }
         if k == K::Plug { let (a, b) = (self.dock.items[from].target.clone(), self.dock.items[to].target.clone()); self.plug_move(&a, &b); }
         let pin = self.dock.items[to].pinned;
         // 固定项不会因为划过「运行中」区域而被取消固定（向上拖出 Dock 才是移除）
@@ -901,12 +1035,12 @@ impl App {
             self.dock.hover_mute = Some((self.dock.items[i].key.clone(), cursor_pt()));
         }
         // 按下时面板就会收起；记住它属于谁，松开时不要又打开
-        self.pressed = match &self.pop { Some(Popup { kind: Kind::Apps, .. }) => "#apps".into(), Some(Popup { kind: Kind::Menu(_) | Kind::Monitor | Kind::Panel(_), .. }) => self.pop_from.clone(), _ => String::new() };
+        self.pressed = match &self.pop { Some(Popup { kind: Kind::Apps, .. }) => "#apps".into(), Some(Popup { kind: Kind::Menu(_) | Kind::Monitor | Kind::Panel(_) | Kind::Fan(_), .. }) => self.pop_from.clone(), _ => String::new() };
         if i.is_some() && self.pop.is_some() { self.take_front(); }
         if !matches!(self.pop, Some(Popup { kind: Kind::Preview(_), .. })) || b == 1 { self.close_pop(); }
         if b == 0 {
             if let Some(i) = i {
-                self.dock.drag = Some(Drag { key: self.dock.items[i].key.clone(), start: p, pos: p, on: false });
+                self.dock.drag = Some(Drag { key: self.dock.items[i].key.clone(), start: p, pos: p, on: false, over: None, merge: None, kept: false });
                 unsafe { SetCapture(self.dock.surf.hwnd); }
             }
         }
@@ -919,7 +1053,11 @@ impl App {
         self.untimer(T_HOVER);
         self.dock.armed = false;
         self.dock.hover_mute = Some((key.to_string(), cursor_pt()));
-        if out { self.cfg.pins.retain(|q| self.dock.items.iter().any(|i| i.key != key && i.target == q.target && i.args == q.args)); } else { self.save_pins(); }
+        if out {
+            let mut left = self.dock.items.clone();
+            left.retain(|i| i.key != key);
+            self.cfg.pins.retain(|q| flat(&left).any(|i| i.target == q.target && i.args == q.args));
+        } else { self.save_pins(); }
         self.cfg.save();
         self.sync_dock();
         if key.starts_with("#plug:") { self.home(|a| a.draw_prefs()); }
@@ -935,7 +1073,19 @@ impl App {
         let p = self.dock.pt(x, y);
         if let Some(d) = self.dock.drag.take() {
             if d.on {
-                self.dock_put(&d.key, p.1 < self.dock.top() - 24.0);
+                self.untimer(T_MERGE);
+                let out = p.1 < self.dock.top() - 24.0;
+                match (&d.merge, &d.over) {
+                    _ if out => {}
+                    (Some(to), _) => self.join(&d.key, to),
+                    // 没停够就松手：还是排到它的位置
+                    (None, Some(to)) => {
+                        let at = |k: &str| self.dock.items.iter().position(|i| i.key == k);
+                        if let (Some(a), Some(b)) = (at(&d.key), at(to)) { self.shift_item(a, b); }
+                    }
+                    _ => {}
+                }
+                self.dock_put(&d.key, out && !d.kept);
                 if !self.dock.plate.has(p.0, p.1) { self.dock.mouse = None; }
                 return;
             }
@@ -968,12 +1118,16 @@ impl App {
     }
 
     pub fn save_pins(&mut self) {
-        for i in self.dock.items.iter_mut().filter(|i| i.k == K::App && i.pinned && i.icon.is_empty() && i.hosted()) {
+        for i in flat_mut(&mut self.dock.items).filter(|i| i.k == K::App && i.pinned && i.icon.is_empty() && i.hosted()) {
             if let Some(f) = i.wins.first().and_then(|h| tasks::keep_icon(*h, &i.key)) { self.icons.forget(&f); i.icon = f; }
         }
-        self.cfg.pins = self.dock.items.iter().filter(|i| i.k == K::App && i.pinned && !i.target.is_empty()).map(|i| Pin { name: i.name.clone(), target: i.target.clone(), args: i.args.clone(), icon: i.icon.clone() }).collect();
+        self.cfg.pins = flat(&self.dock.items).filter(|i| i.k == K::App && i.pinned && !i.target.is_empty()).map(|i| Pin { name: i.name.clone(), target: i.target.clone(), args: i.args.clone(), icon: i.icon.clone(), group: i.group.clone() }).collect();
     }
 
+    /// 分组里前四个应用的图标
+    pub fn minis(&self, it: &Item, px: i32) -> Vec<Option<windows::Win32::Graphics::Direct2D::ID2D1Bitmap>> {
+        it.kids.iter().take(4).map(|k| self.icons.get(&k.icon_key(), if k.icon.is_empty() { &k.target } else { &k.icon }, k.wins.first().copied().unwrap_or(0), px)).collect()
+    }
     /// 设置自定义图标；空字符串恢复默认。key 是 Dock 条目、应用面板的目标，或 # 开头的内置图标
     pub fn set_icon(&mut self, key: &str, file: String) {
         let old = self.cfg.clone();
@@ -981,9 +1135,9 @@ impl App {
         let mut keys = vec![key.to_string()];
         if !key.starts_with('#') {
             if key.starts_with(crate::launcher::PREFIX) { keys.push(tasks::target_key(key)); }
-            let name = self.dock.items.iter().find(|i| keys.contains(&i.key)).map(|i| i.name.clone());
+            let name = flat(&self.dock.items).find(|i| keys.contains(&i.key)).map(|i| i.name.clone());
             if let Some(n) = name { keys.extend(APPS.lock().unwrap().iter().filter(|a| a.name == n).map(|a| a.target.clone())); }
-            for p in self.cfg.pins.iter_mut() { if self.dock.items.iter().any(|i| i.target == p.target && i.args == p.args && keys.contains(&i.key)) { p.icon.clear(); } }
+            for p in self.cfg.pins.iter_mut() { if flat(&self.dock.items).any(|i| i.target == p.target && i.args == p.args && keys.contains(&i.key)) { p.icon.clear(); } }
         }
         keys.sort();
         keys.dedup();
@@ -1007,7 +1161,9 @@ impl App {
     }
 
     pub fn start_app(&mut self, it: &Item) {
-        if self.cfg.bounce { self.dock.bounce(&it.key); }
+        // 在分组里的，让整组跳
+        let top = self.dock.items.iter().find(|i| i.kids.iter().any(|k| k.key == it.key)).map_or(it.key.clone(), |g| g.key.clone());
+        if self.cfg.bounce { self.dock.bounce(&top); }
         let k = it.key.clone();
         self.home(|a| a.pending_launch = Some((k, a.fg, Instant::now())));
         tasks::launch(&it.target, &it.args);
@@ -1024,13 +1180,25 @@ impl App {
             K::Plug if self.plugins.list.iter().any(|p| p.id == it.target && p.panel == "monitor") => { let at = self.above(i); self.open_monitor(at); self.pop_from = it.key; }
             K::Plug if self.plugins.list.iter().any(|p| p.id == it.target && p.panel == "custom") => { let at = self.above(i); self.open_panel(&it.target, at); self.pop_from = it.key; }
             K::Plug => { let (m, at) = (self.dock_menu(i), self.above(i)); self.toggle(Kind::Menu(m), at); self.pop_from = it.key; }
-            K::App if self.cfg.stack && it.folder() => {
+            K::App | K::Group if it.k == K::Group || self.cfg.stack && it.folder() => {
                 if self.pressed == it.key { return; }
-                let (m, at) = (folder_menu(&it.target), self.above(i));
-                self.toggle(Kind::Menu(m), at);
+                let at = self.above(i);
+                self.open_fan(&it, at);
                 self.pop_from = it.key;
             }
-            K::App => {
+            K::Group => {}
+            K::App => self.app_click(&it),
+        }
+    }
+    /// 点了展开的分组里的一个
+    pub fn kid_click(&mut self, key: &str) {
+        let it = flat(&self.dock.items).find(|i| i.key == key).cloned();
+        self.close_pop();
+        if let Some(it) = it { self.app_click(&it); }
+    }
+    fn app_click(&mut self, it: &Item) {
+        {
+            {
                 self.step_out();
                 self.close_pop();
                 let shift = unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0;
@@ -1042,7 +1210,7 @@ impl App {
                 match decide_click(it.wins.len(), act, tray_hit.is_some(), shift, self.cfg.click_min, prev) {
                     ClickAct::Launch => {
                         if !shift { self.dock.last_click = Some((it.key.clone(), ClickKind::Launch, Instant::now())); }
-                        self.start_app(&it);
+                        self.start_app(it);
                     }
                     ClickAct::TrayWake => if let Some((h, u)) = tray_hit {
                         self.dock.last_click = Some((it.key.clone(), ClickKind::Wake, Instant::now()));
@@ -1084,23 +1252,66 @@ impl App {
     }
     /// 从这块屏的 Dock、顶栏上操作的窗口
     pub fn spot_here(&mut self, h: isize) -> crate::fx::Spot { if self.dock.items.iter().any(|i| i.wins.contains(&h)) { self.spot(h) } else { self.spot_out(h) } }
-    /// 窗口对应的 Dock 图标中心（屏幕物理像素）；没有图标时用 Dock 中间，Dock 隐藏时用屏幕底边
+    /// 窗口对应的 Dock 图标中心（屏幕物理像素）；没有图标时用 Dock 中间。
+    /// Dock 收起着时给的是它伸出来以后的位置，另记离屏幕边缘还有多远
     fn spot(&self, h: isize) -> crate::fx::Spot {
         let s = self.scale;
         let i = self.dock.items.iter().position(|i| i.wins.contains(&h));
-        if !self.cfg.dock_on() && !self.cfg.bar_on() { return crate::fx::Spot { x: (self.screen.left + self.screen.right) as f32 / 2.0, y: self.screen.bottom as f32, w: 30.0 * s }; }
+        if !self.cfg.dock_on() && !self.cfg.bar_on() { return crate::fx::Spot { x: (self.screen.left + self.screen.right) as f32 / 2.0, y: self.screen.bottom as f32, w: 30.0 * s, side: 0, off: 0.0 }; }
         if !self.cfg.dock_on() {
             // 只有任务栏：收进任务图标；没放任务图标时收到栏的中间
             let b = &self.bar.surf;
             let r = Some(self.bar.rect(&Hit::Win(h))).filter(|r| r.w > 0.0).or(i.map(|i| self.task_rect(i))).unwrap_or_default();
             let x = if r.w > 0.0 { b.x as f32 + (r.x + r.w / 2.0) * s } else { b.x as f32 + b.w as f32 / 2.0 };
             let y = if self.cfg.low() { b.y as f32 + b.h as f32 / 2.0 } else { self.screen.bottom as f32 };
-            return crate::fx::Spot { x, y, w: 30.0 * s };
+            return crate::fx::Spot { x, y, w: 30.0 * s, side: 0, off: 0.0 };
         }
         let r = i.and_then(|i| self.dock.rects.get(i)).copied().unwrap_or(R::new(self.dock.plate.x + self.dock.plate.w / 2.0 - 20.0, self.dock.plate.y, 40.0, self.dock.plate.h));
-        let q = Dock::out(self.dock.pos, self.dock.dim().1, r);
-        let y = if self.dock.hide > 0.5 && self.dock.pos == 0 { self.screen.bottom as f32 } else { self.dock.surf.y as f32 + (q.y + q.h / 2.0) * s };
-        crate::fx::Spot { x: self.dock.surf.x as f32 + (q.x + q.w / 2.0) * s, y, w: r.w * s * 0.8 }
+        let (side, h) = (self.dock.pos, self.dock.dim().1);
+        let q = Dock::out(side, h, R::new(r.x, r.y - self.dock.hide * (h + 4.0), r.w, r.h));
+        let (x, y) = (self.dock.surf.x as f32 + (q.x + q.w / 2.0) * s, self.dock.surf.y as f32 + (q.y + q.h / 2.0) * s);
+        let edge = match side { 1 => x - self.screen.left as f32, 2 => self.screen.right as f32 - x, _ => self.screen.bottom as f32 - y };
+        let p = crate::fx::Spot { x, y, w: r.w * s * 0.8, side, off: if self.dock.hide > 0.02 { edge } else { 0.0 } };
+        // 开始菜单压着时不探出来
+        if self.dock.duck { p.sunk() } else { p }
+    }
+
+    /// 从别处拖着东西经过 Dock 或顶栏
+    pub fn drag_over(&mut self, h: isize, x: i32, y: i32) {
+        let mut on = None;
+        if h == self.dock.surf.hwnd.0 as isize {
+            let p = self.dock.pt(x, y);
+            if self.dock.mouse != Some(p) { self.dock.mouse = Some(p); self.dock.dirty = true; }
+            on = self.dock.at(p.0, p.1).map(|i| &self.dock.items[i]).filter(|i| i.k == K::App).map(|i| (i.key.clone(), i.wins.clone()));
+        } else if h == self.bar.surf.hwnd.0 as isize {
+            // 自动隐藏的顶栏，拖着东西经过时也不收
+            if !self.bar.mouse { self.bar.mouse = true; self.bar.dirty = true; }
+            let hit = self.bar_hit(x, y).filter(|h| matches!(h, Hit::Task(_) | Hit::Win(_)));
+            on = match &hit {
+                Some(Hit::Win(w)) => Some((format!("#{w}"), vec![*w])),
+                Some(t) => self.bar_item(t).map(|i| &self.dock.items[i]).map(|i| (i.key.clone(), i.wins.clone())),
+                None => None,
+            };
+            if hit != self.bar.hover { self.bar.hover = hit; self.draw_bar(); }
+        } else { self.on_move(h, x, y); }
+        let on = on.filter(|o| !o.1.is_empty());
+        if self.spring.as_ref().map(|s| &s.id) == on.as_ref().map(|o| &o.0) { return; }
+        match on {
+            Some((id, wins)) => { self.close_pop(); self.spring = Some(crate::drop::Spring::new(id, &wins, &self.mru, self.fg)); self.timer(T_SPRING, crate::drop::FIRST); }
+            None => { self.spring = None; self.untimer(T_SPRING); }
+        }
+    }
+    pub fn drag_out(&mut self, h: isize) {
+        self.spring = None;
+        self.untimer(T_SPRING);
+        self.on_leave(h);
+    }
+    /// 停够了：把窗口切到前面。不能走 step_out，它按的 Esc 会取消拖放
+    pub fn spring_go(&mut self) {
+        self.untimer(T_SPRING);
+        let Some((h, more)) = self.spring.as_mut().and_then(|s| s.next()) else { return };
+        if h != self.fg || unsafe { IsIconic(tasks::hw(h)) }.as_bool() { self.win_show(h); }
+        if more { self.timer(T_SPRING, crate::drop::NEXT); }
     }
 
     pub fn dock_drop(&mut self, files: Vec<String>, x: i32, y: i32) {
@@ -1130,6 +1341,29 @@ impl App {
 }
 
 fn is_app(f: &str) -> bool { let l = f.to_lowercase(); l.ends_with(".lnk") || l.ends_with(".exe") }
+/// 拖着图标经过另一个时：换位置、合成一组，还是再等等
+#[derive(PartialEq, Debug)]
+enum Aim { Swap, Join, Wait }
+/// at：拖着的图标的中心在那个图标上的位置 0..1；right：它在被拖的右边；on：已经亮起合并的框，不容易丢。
+/// 不能合的一碰到就换，能合的快要越过去才换
+fn aim(at: f32, right: bool, joins: bool, on: bool) -> Aim {
+    let past = if right { at } else { 1.0 - at };
+    let (lo, hi) = if on { (0.02, 0.95) } else { (0.12, 0.86) };
+    if !joins || past > hi { Aim::Swap } else if past > lo { Aim::Join } else { Aim::Wait }
+}
+/// 分组的图标：浅色底板上最多四个小图标
+pub fn tile(g: &Gfx, r: R, pics: &[Option<windows::Win32::Graphics::Direct2D::ID2D1Bitmap>], op: f32) {
+    let q = r.inset(r.w * 0.04);
+    let mut c = if g.dark { rgba(0xFFFFFF, 0.18) } else { rgba(0xFFFFFF, 0.55) };
+    c.a *= op;
+    g.fill(q, q.w * 0.24, c);
+    g.stroke(q.inset(0.4), q.w * 0.24, if g.dark { rgba(0xFFFFFF, 0.18) } else { rgba(0, 0.12) }, 0.8);
+    let (n, gap) = (q.w * 0.36, q.w * 0.093);
+    for (i, p) in pics.iter().take(4).enumerate() {
+        let b = R::new(q.x + gap + (i % 2) as f32 * (n + gap), q.y + gap + (i / 2) as f32 * (n + gap), n, n);
+        match p { Some(p) => g.image(p, b, op), None => g.fill(b.inset(1.0), n * 0.22, rgba(0x8E8E93, 0.7 * op)) }
+    }
+}
 /// 除应用外，文件夹和网址快捷方式也能固定
 pub fn can_pin(f: &str) -> bool { is_app(f) || f.to_lowercase().ends_with(".url") || std::path::Path::new(f).is_dir() }
 
@@ -1375,5 +1609,40 @@ mod tests {
         assert_eq!(hit_at(&rects, is_sep, 73.0, icon, gap, 140.0, 60.0), Some(0));
         assert_eq!(hit_at(&rects, is_sep, 73.0, icon, gap, 100.0 + 2.0 * cw + 30.0, 60.0), None);
         assert_eq!(hit_at(&rects, is_sep, 73.0, icon, gap, 100.0 + 2.0 * cw + 30.0, 85.0), Some(3));
+    }
+}
+
+#[cfg(test)]
+mod groups {
+    use super::*;
+    fn app(n: &str, group: &str) -> Item { Item { k: K::App, key: n.into(), name: n.into(), target: format!("{n}.exe"), args: String::new(), icon: String::new(), pinned: true, wins: vec![], exe: String::new(), aumid: String::new(), tray: false, group: group.into(), kids: vec![] } }
+    fn names(v: &[Item]) -> Vec<String> { v.iter().map(|i| i.name.clone()).collect() }
+    #[test]
+    fn folds_and_unfolds() {
+        let v = vec![app("a", ""), Item { wins: vec![7], ..app("b", "1") }, app("c", ""), Item { wins: vec![8, 9], ..app("d", "1") }, app("e", "2")];
+        let f = fold(v);
+        // 同组的收到第一个成员的位置；只剩一个的解散
+        assert_eq!(names(&f), ["a", "b · d", "c", "e"]);
+        assert!(f[1].k == K::Group && f[1].wins == [7, 8, 9] && f[1].of(8).name == "d" && f[1].of(5).k == K::Group);
+        assert!(f[3].k == K::App && f[3].group.is_empty());
+        assert_eq!(flat(&f).map(|i| i.name.as_str()).collect::<String>(), "abdce");
+        assert_eq!(new_group(&f), "2");
+        // 再折一次不变
+        assert_eq!(names(&fold(unfold(f.clone()))), names(&f));
+        // 没固定的不进组
+        assert_eq!(fold(vec![app("a", "1"), Item { pinned: false, ..app("b", "1") }]).len(), 2);
+    }
+    #[test]
+    fn aims() {
+        // 从左往右拖过去：先等，到正中合，越过正中换位置；反过来也一样
+        assert_eq!([0.1, 0.2, 0.8, 0.9].map(|x| aim(x, true, true, false)), [Aim::Wait, Aim::Join, Aim::Join, Aim::Swap]);
+        assert_eq!([0.1, 0.5, 0.9].map(|x| aim(x, false, true, false)), [Aim::Swap, Aim::Join, Aim::Wait]);
+        // 框亮起后手抖一下不会丢
+        assert_eq!([0.05, 0.9, 0.97].map(|x| aim(x, true, true, true)), [Aim::Join, Aim::Join, Aim::Swap]);
+        // 不能合的一碰到就换
+        assert_eq!(aim(0.1, true, false, false), Aim::Swap);
+        let g = Item::pack(vec![app("a", "1"), app("b", "1")]);
+        assert!(joins(&app("c", ""), &g) && joins(&app("c", ""), &app("a", "")) && !joins(&g, &app("c", "")) && !joins(&app("a", ""), &app("a", "")));
+        assert!(!joins(&app("a", ""), &Item { k: K::Bin, ..app("bin", "") }));
     }
 }

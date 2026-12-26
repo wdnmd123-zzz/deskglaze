@@ -82,6 +82,7 @@ pub fn run() {
         a.bar.surf.save(&out.join(format!("{n}-bar.bmp")));
         a.dock.surf.save(&out.join(format!("{n}-dock.bmp")));
         if let Some(i) = &a.island { i.surf.save(&out.join(format!("{n}-island.bmp"))); }
+        for l in &a.layers { l.surf.save(&out.join(format!("{n}-layer-{}.bmp", l.name))); }
         if let Some(p) = &a.prefs { p.surf.save(&out.join(format!("{n}-set.bmp"))); }
         if let Some(p) = &a.pop { p.surf.save(&out.join(format!("{n}-pop.bmp"))); }
         // 横幅和右键菜单不会同时出现，存在同一层；若有级联二级菜单一并保存
@@ -344,7 +345,8 @@ pub fn run() {
             "stack" => { with(|a| if let Some(i) = a.dock.items.iter().position(|i| i.pinned && std::path::Path::new(&i.target).is_dir()) { a.dock_click(i); } else { say(format!("没有文件夹 {:?}", a.dock.items.iter().map(|i| i.target.clone()).collect::<Vec<_>>())); }); pump(500); }
             "plugmenu" => { with(|a| if let Some(k) = a.plugins.list.iter().position(|p| p.id == v) { let m = a.plugin_menu(k); let w = (a.screen.right - a.screen.left) as f32 / a.scale; a.toggle(popup::Kind::Menu(m), popup::At::Below(w / 2.0 - 60.0)); }); pump(500); }
             // 商店：选分类、输入搜索词
-            "storetab" => { with(|a| a.in_prefs(|a| a.run(popup::Act::StoreTab(v.parse().unwrap_or(0))))); pump(200); }
+            "storetab" => { with(|a| a.in_prefs(|a| a.run(popup::Act::StoreTab(v.into())))); pump(200); }
+            "plugkind" => { with(|a| a.in_prefs(|a| a.run(popup::Act::PlugKind(v.into())))); pump(200); }
             "storefind" => { with(|a| a.in_prefs(|a| { a.run(popup::Act::PlugFocus("find".into())); for c in v.encode_utf16() { a.pop_char(c); } })); pump(200); }
             // 插件面板：打开、执行动作、输入文字后回车
             "ui" => { with(|a| { let w = (a.screen.right - a.screen.left) as f32 / a.scale; a.open_panel(v, popup::At::Mid(w / 2.0)); }); uiwait(); }
@@ -395,7 +397,34 @@ pub fn run() {
             }
             "plugfull" => { FULL.store(v == "1", std::sync::atomic::Ordering::Relaxed); pump(1200); with(|a| say(format!("全屏={}", a.all_full()))); }
             "plugon" => { let (id, on) = v.split_once('/').unwrap_or((v, "1")); with(|a| { let on: Vec<String> = if on == "1" { vec![id.into()] } else { vec![] }; a.plugins.sync(&on, false); a.plug_sync(); }); pump(100); }
-            "tuck" => { with(|a| { a.bar.tucked = v == "1"; a.draw_bar(); a.plug_tick(); }); pump(50); }
+            "tuck" => {
+                let on = v == "1";
+                with(|a| {
+                    a.cfg.bar_autohide = on;
+                    a.cfg.bar_hide_when = 0;
+                    a.bar.mouse = false;
+                    a.bar.hide = if on { 1.0 } else { 0.0 };
+                    a.draw_bar();
+                    a.plug_tick();
+                });
+                pump(50);
+            }
+            // 顶栏收起后把鼠标移到边缘的感应条上：先 tuck:1
+            "peek" => {
+                let mut h = 0;
+                with(|a| { let (q, s) = (&a.bar.sensor, a.screen); h = q.hwnd.0 as isize; say(format!("感应条 显示={} 位置 {:?}，离屏幕右边 {}", q.shown.get(), (q.x, q.y, q.w, q.h), s.right - q.x - q.w)); });
+                emit(Ev::Move(h, 50, 1));
+                pump(350);
+                with(|a| say(format!("移上去后 收起={:.2} 顶栏显示={} 感应条显示={}", a.bar.hide, a.bar.surf.shown.get(), a.bar.sensor.shown.get())));
+                pump(1200);
+                with(|a| say(format!("离开后 收起={:.2} 感应条显示={}", a.bar.hide, a.bar.sensor.shown.get())));
+            }
+            // 插件的图层都在哪、多大
+            "layers" => with(|a| say(format!("图层 {:?}", a.layers.iter().map(|l| (l.name.clone(), l.at, l.surf.w, l.surf.h, l.surf.shown.get())).collect::<Vec<_>>()))),
+            // 对插件做一个动作：plugact:标识/动作
+            "plugact" => { let (id, x) = v.split_once('/').unwrap_or((v, "")); with(|a| a.plugins.act(a.ctl, id, x, "")); pump(900); }
+            // 图层收滚轮：layerwheel:名字/格数
+            "layerwheel" => { let (n, d) = v.split_once('/').unwrap_or((v, "1")); let mut h = 0; with(|a| h = a.layers.iter().find(|l| l.name == n).map_or(0, |l| l.surf.hwnd.0 as isize)); emit(Ev::Wheel(h, d.parse::<i32>().unwrap_or(1) * 120)); pump(400); }
             "sleep" => { std::thread::sleep(Duration::from_millis(v.parse().unwrap_or(3000))); emit(Ev::Power); }
             "opt" => with(|a| match v { "dnd" => a.cfg.dnd ^= true, "own" => a.cfg.own_toasts ^= true, _ => {} }),
             // 应用通知排队，再看插件的提醒会不会影响它们
@@ -744,6 +773,86 @@ pub fn run() {
                 say(format!("托盘菜单跳过动画={on}；之后的普通窗口跳过={off}；测试窗口像菜单={}", fx::menuish(h)));
                 let _ = DestroyWindow(h);
             },
+            // 拖着文件停在图标上：最小化的两个窗口应先后还原；中途离开就不动。会切换前台窗口，要在隐藏桌面上运行
+            "spring" => unsafe {
+                let mk = || CreateWindowExW(WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW, w!("Static"), w!(""), WS_POPUP, 0, 0, 10, 10, None, None, None, None).unwrap();
+                let v = [mk(), mk()];
+                for h in v { let _ = ShowWindow(h, SW_SHOWMINNOACTIVE); }
+                let icons = || v.map(|h| IsIconic(h).as_bool());
+                let mut p = None;
+                with(|a| if let Some(i) = a.dock.items.iter().position(|i| i.k == dock::K::App) {
+                    a.dock.items[i].wins = v.iter().map(|h| h.0 as isize).collect();
+                    p = Some((a.dock.surf.hwnd.0 as isize, (a.dock.center(i) * a.scale) as i32, ((a.dock.surf.h as f32 / a.scale - 24.0) * a.scale) as i32));
+                });
+                let Some((h, x, y)) = p else { say("Dock 上没有应用".into()); continue };
+                let hold = |ms: u64| for _ in 0..ms / 50 { emit(Ev::Over(h, x, y)); pump(50); };
+                hold(250); emit(Ev::Out(h)); pump(700);
+                let left = icons();
+                hold(350); let early = icons();
+                hold(400); let one = icons();
+                hold(1200); let two = icons();
+                emit(Ev::Out(h));
+                say(format!("拖着悬停，最小化状态: 提前离开 {left:?} 不到时间 {early:?} 停够 {one:?} 接着停 {two:?}"));
+                for h in v { let _ = DestroyWindow(h); }
+            },
+            // 面板的打开、关闭动画，真实上屏几秒：fade:1,3,4 是 open_by_code 的编号。
+            // 每帧截屏，与「完全显示」「没有面板」两张比较，得出显现了百分之几；再不截屏走一遍，统计每帧耗时
+            "fade" => for k in v.split(',').filter_map(|k| k.parse::<usize>().ok()) {
+                with(|a| a.cfg.panel_fx = true);
+                SHOW.store(true, std::sync::atomic::Ordering::Relaxed);
+                let shut = || with(|a| { a.close_pop(); a.pop_fx(); a.prefs = None; });
+                let mut at = (0, 0, 1, 1);
+                with(|a| a.open_by_code(k));
+                pump(900);
+                with(|a| if let Some(p) = a.pop.as_ref().or(a.prefs.as_ref()) { at = (p.surf.x, p.surf.y, p.surf.w.min(700), p.surf.h.min(500)); });
+                let full = gfx::Surface::peek_at(at);
+                shut();
+                pump(500);
+                let bare = gfx::Surface::peek_at(at);
+                let diff = |a: &[u8], b: &[u8]| a.iter().zip(b).step_by(7).map(|(a, b)| a.abs_diff(*b) as u64).sum::<u64>().max(1);
+                let all = diff(&full, &bare);
+                let film = |ms: u128| {
+                    let (t, mut v) = (Instant::now(), vec![]);
+                    while t.elapsed().as_millis() < ms {
+                        with(|a| if a.animating() { a.tick(); });
+                        unsafe { let _ = windows::Win32::Graphics::Dwm::DwmFlush(); }
+                        let p = gfx::Surface::peek_at(at);
+                        v.push(format!("{}:{}", t.elapsed().as_millis(), diff(&p, &bare) * 100 / all));
+                    }
+                    v.join(" ")
+                };
+                with(|a| a.open_by_code(k));
+                let up = film(450);
+                shut();
+                let down = film(300);
+                say(format!("动画 {k} 打开 毫秒:显现% {up}"));
+                say(format!("动画 {k} 关闭 毫秒:显现% {down}；残影没收干净={}", fade::busy()));
+                let mut cost = vec![];
+                for open in [true, false] {
+                    if open { with(|a| a.open_by_code(k)); } else { shut(); }
+                    for _ in 0..16 {
+                        let t = Instant::now();
+                        with(|a| if a.animating() { a.tick(); });
+                        cost.push(t.elapsed().as_secs_f32() * 1000.0);
+                        unsafe { let _ = windows::Win32::Graphics::Dwm::DwmFlush(); }
+                    }
+                }
+                cost.sort_by(f32::total_cmp);
+                say(format!("动画 {k} 每帧 中位 {:.2} ms 最慢 {:.2} ms", cost[cost.len() / 2], cost[cost.len() - 1]));
+                pump(300);
+                SHOW.store(false, std::sync::atomic::Ordering::Relaxed);
+            },
+            // 开始菜单压住时，鼠标在 Dock 上也要收起；关掉后回来
+            "duck" => {
+                with(|a| { a.cfg.autohide = true; a.cfg.hide_when = 1; a.dock.mouse = Some((a.dock.center(0), a.dock.top())); a.dock.dirty = true; });
+                let mut s = vec![];
+                for on in [false, true, false] {
+                    with(|a| { a.dock.duck = on; a.dock.dirty = true; });
+                    pump(900);
+                    with(|a| s.push((on, a.dock.hidden())));
+                }
+                say(format!("开始菜单压住 / Dock 收起: {s:?}"));
+            }
             // 完全透明、不接收鼠标的窗口放到不同位置，检查 Dock 是否判定被挡
             "cover" => unsafe {
                 let h = CreateWindowExW(WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW, w!("Static"), w!(""), WS_POPUP, 0, 0, 10, 10, None, None, None, None).unwrap();
@@ -789,6 +898,78 @@ pub fn run() {
                 with(|a| if let Some(p) = &a.pop { say(format!("面板 {:?} 高 {:.0}", p.kind.id(), p.surf.h as f32 / a.scale)); });
             }
             "pinfake" => { with(|a| { a.cfg.pins = ["notepad", "calc", "mspaint", "cmd"].map(|n| config::Pin { name: n.into(), target: format!("C:\\Windows\\System32\\{n}.exe"), ..Default::default() }).to_vec(); a.sync_dock(); a.draw_bar(); }); pump(200); }
+            // 藏起来的 Dock 收到最小化的窗口时探出来，过一会儿再藏回去；窗口是假的
+            "peekdock" => {
+                with(|a| { a.dock.mouse = None; a.cfg.autohide = true; a.cfg.hide_when = 0; if let Some(i) = a.dock.items.iter_mut().find(|i| i.k == dock::K::App) { i.wins = vec![0x7FFF1]; } a.dock.dirty = true; });
+                let at = |t: &str| with(|a| say(format!("{t}: 收起={:.2} 探头={}", a.dock.hide, a.dock.peek)));
+                pump(1500); at("自动隐藏后");
+                emit(Ev::Peek(0x7FFF2)); pump(400); at("不在 Dock 上的窗口");
+                with(|a| if let Some(i) = a.dock.items.iter_mut().find(|i| i.k == dock::K::App) { i.wins = vec![0x7FFF1]; });
+                emit(Ev::Peek(0x7FFF1)); pump(400); at("收到窗口 0.4 秒");
+                pump(2500); at("2.9 秒");
+            }
+            // 分组：dockgroup:make 前三个合成一组并展开，dockgroup:folder 展开文件夹，dockgroup:menu 右键菜单，dockgroup:drag 真的拖一次
+            "dockgroup" => {
+                match v {
+                    "drag" => {
+                        let (mut h, mut p, mut k) = (0, vec![], 1.0);
+                        with(|a| { a.dock.drag = None; h = a.dock.surf.hwnd.0 as isize; k = a.scale; p = a.dock.items.iter().enumerate().filter(|i| i.1.k == dock::K::App).map(|(i, _)| (a.dock.center(i), a.dock.plate.y + a.dock.plate.h / 2.0)).collect::<Vec<_>>(); });
+                        if p.len() < 2 { say("图标不够".into()); continue }
+                        let at = |i: usize, d: f32| (((p[i].0 + d) * k) as i32, (p[i].1 * k) as i32);
+                        let names = || { let mut s = vec![]; with(|a| s = a.dock.items.iter().filter(|i| matches!(i.k, dock::K::App | dock::K::Group)).map(|i| i.name.clone()).collect::<Vec<_>>()); s };
+                        say(format!("拖之前 {:?}", names()));
+                        let (a, b) = (at(0, 0.0), at(1, 0.0));
+                        emit(Ev::Move(h, a.0, a.1)); emit(Ev::Down(h, 0, a.0, a.1));
+                        for i in 1..=12 { emit(Ev::Move(h, a.0 + (b.0 - a.0) * i / 12, a.1)); pump(12); }
+                        pump(500);
+                        save("group-over");
+                        emit(Ev::Up(h, 0, b.0, b.1));
+                        pump(400);
+                        say(format!("停住松手后 {:?}", names()));
+                        with(|a| say(format!("固定项 {:?}", a.cfg.pins.iter().map(|p| (p.name.clone(), p.group.clone())).collect::<Vec<_>>())));
+                    }
+                    // 从展开的分组里拖一个：pull 放进 Dock，back 放回去，away 放到别处，lost 收不到松手的消息
+                    "pull" | "back" | "away" | "lost" => {
+                        let (mut from, mut to, mut k) = (None, (0, 0, 0), 1.0);
+                        with(|a| {
+                            if a.pop.is_none() { if let Some(i) = a.dock.items.iter().position(|i| i.k == dock::K::Group) { a.dock_click(i); } }
+                            k = a.scale;
+                            from = a.pop.as_ref().and_then(|p| Some((p.surf.hwnd.0 as isize, p.surf.x, p.surf.y, p.find(&|x| matches!(x, popup::Act::Kid(_)))?)));
+                            let last = a.dock.items.iter().rposition(|i| i.k == dock::K::App).unwrap_or(0);
+                            to = (a.dock.surf.hwnd.0 as isize, a.dock.surf.x + (a.dock.center(last) * k) as i32, a.dock.surf.y + ((a.dock.plate.y + a.dock.plate.h / 2.0) * k) as i32);
+                        });
+                        pump(400);
+                        let Some((h, px, py, r)) = from else { say("分组没展开".into()); continue };
+                        let (x, y) = (px + ((r.x + r.w - 24.0) * k) as i32, py + ((r.y + 24.0) * k) as i32);
+                        let at = |t: &str| with(|a| say(format!("{v} {t}: 浮着={} Dock 接手={} 面板开着={} {:?}", a.pop.as_ref().and_then(|p| p.pull.as_ref()).is_some_and(|q| q.on), a.dock.drag.is_some(), a.pop.is_some(), a.dock.items.iter().filter(|i| !i.name.is_empty()).map(|i| i.name.clone()).collect::<Vec<_>>())));
+                        // 谁拿着鼠标就发给谁，坐标是它自己的
+                        let go = |x: i32, y: i32, up: bool| {
+                            let mut e = None;
+                            with(|a| e = Some(if a.dock.drag.is_some() { (to.0, x - a.dock.surf.x, y - a.dock.surf.y) } else { (h, x - px, y - py) }));
+                            if let Some((h, x, y)) = e { emit(if up { Ev::Up(h, 0, x, y) } else { Ev::Move(h, x, y) }); }
+                        };
+                        emit(Ev::Move(h, x - px, y - py)); emit(Ev::Down(h, 0, x - px, y - py));
+                        go(x + 3, y, false); at("手抖 3 像素");
+                        for i in 1..=5 { go(x + i * 6, y - i * 2, false); pump(12); }
+                        at("拖开一点"); save(&format!("pull-{v}"));
+                        let end = match v { "pull" => (to.1, to.2), "away" => (x + 700, y - 300), _ => (x + 40, y - 10) };
+                        for i in 1..=20 { go(x + 30 + (end.0 - x - 30) * i / 20, y + (end.1 - y) * i / 20, false); pump(12); }
+                        at("到了地方"); save(&format!("pull2-{v}"));
+                        if v == "lost" { SHOW.store(true, std::sync::atomic::Ordering::Relaxed); pump(200); SHOW.store(false, std::sync::atomic::Ordering::Relaxed); } else { go(end.0, end.1, true); }
+                        pump(400); at("松手后");
+                        with(|a| a.close_pop());
+                    }
+                    "menu" => with(|a| if let Some(i) = a.dock.items.iter().position(|i| i.k == dock::K::Group) { let (m, at) = (a.dock_menu(i), a.above(i)); a.open(popup::Kind::Menu(m), at); }),
+                    "undo" => { with(|a| if let Some(k) = a.dock.items.iter().find(|i| i.k == dock::K::Group).map(|i| i.key.clone()) { a.run(popup::Act::Ungroup(k)); }); with(|a| say(format!("解散后 {:?}", a.dock.items.iter().map(|i| i.name.clone()).collect::<Vec<_>>()))); }
+                    _ => with(|a| {
+                        if v == "make" { for p in a.cfg.pins.iter_mut().take(3) { p.group = "1".into(); } a.sync_dock(); a.draw_dock(); }
+                        if v == "folder" { a.cfg.pins.push(config::Pin { name: "文件夹".into(), target: std::env::var("FAN").unwrap_or_default(), ..Default::default() }); a.sync_dock(); a.draw_dock(); }
+                        let i = a.dock.items.iter().position(|i| if v == "folder" { i.folder() } else { i.k == dock::K::Group });
+                        if let Some(i) = i { a.dock_click(i); } else { say("没有可展开的".into()); }
+                    }),
+                }
+                pump(900);
+            }
             "slots" => with(|a| {
                 a.setting(popup::Act::Slot(1, true));
                 let i = a.cfg.icon;
@@ -962,7 +1143,7 @@ pub fn run() {
             "fx" => {
                 let Ok(h) = (unsafe { FindWindowW(None, windows::core::w!("DeskGlazeProbe")) }) else { say("没有测试窗口".into()); continue };
                 let id = h.0 as isize;
-                let s = crate::fx::Spot { x: 1280.0, y: 1500.0, w: 80.0 };
+                let s = crate::fx::Spot { x: 1280.0, y: 1500.0, w: 80.0, side: 0, off: 0.0 };
                 let v = if let Some(x) = v.strip_suffix('!') { crate::fx::probe::EVERY.store(4, std::sync::atomic::Ordering::Relaxed); x } else { crate::fx::probe::EVERY.store(0, std::sync::atomic::Ordering::Relaxed); v };
                 *crate::fx::probe::NAME.lock().unwrap() = v.into();
                 crate::fx::probe::TIMES.lock().unwrap().clear();

@@ -1392,7 +1392,7 @@ impl App {
             geo.own_tab = !self.cfg.groups.is_empty();
             title(&mut y, t!("apps.pinned"), Some((t!("apps.all.go"), 1)), hits);
             // Dock 上固定的应用，直接用 Dock 已加载的图标
-            let pins: Vec<_> = self.dock.items.iter().filter(|i| i.k == crate::dock::K::App && i.pinned).collect();
+            let pins: Vec<_> = crate::dock::flat(&self.dock.items).filter(|i| i.k == crate::dock::K::App && i.pinned).collect();
             let cw = iw / 6.0;
             for (i, it) in pins.iter().enumerate() {
                 let r = R::new(x0 + (i % 6) as f32 * cw, y + (i / 6) as f32 * 88.0, cw, 88.0);

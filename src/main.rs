@@ -3,6 +3,7 @@
 //! 单 UI 线程 + 事件驱动；空闲时阻塞在 GetMessage，不占 CPU。
 #[macro_use]
 mod lang;
+mod layer;
 mod admin;
 mod app;
 mod autostart;
@@ -13,8 +14,14 @@ mod center;
 mod config;
 mod desk;
 mod dock;
+mod drop;
+mod fade;
 mod feedback;
+mod end;
+mod fan;
 mod fx;
+mod gear;
+mod glance;
 mod gfx;
 mod glide;
 mod helper;
@@ -96,6 +103,9 @@ pub const NOTE_MON: usize = 19;
 pub const NOTE_BORN: usize = 20;
 /// 在系统代管的标题栏按钮上按下了鼠标（见 fx.rs）
 pub const NOTE_PRESS: usize = 28;
+/// 窗口不经过我们就最小化了，替身已顶上；动画开始往图标里收（见 fx.rs）
+pub const NOTE_SHRUNK: usize = 29;
+pub const NOTE_PEEK: usize = 30;
 pub const NOTE_STORE: usize = 21;
 pub const NOTE_PICS: usize = 22;
 pub const NOTE_GLASS: usize = 23;
@@ -125,6 +135,11 @@ pub enum Ev {
     Focus(isize),
     Cancel(isize),
     Drop(isize, Vec<String>, i32, i32),
+    /// 从别处拖着东西经过 / 离开（或已放下），见 drop.rs
+    Over(isize, i32, i32),
+    Out(isize),
+    /// 开始菜单、搜索这类系统面板出现了
+    Start,
     Timer(usize),
     Hotkey(usize),
     Shell(u32, isize),
@@ -133,6 +148,8 @@ pub enum Ev {
     Toast(isize),
     /// 在别的窗口的标题栏按钮上按下了鼠标 / 开始拖动别的窗口
     Press(isize),
+    Shrunk(isize),
+    Peek(isize),
     Drag(isize),
     /// 新窗口已被藏住，等着做打开动画
     Born(isize),
@@ -204,6 +221,7 @@ unsafe extern "system" fn surf_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> 
             DragFinish(d);
             emit(Ev::Drop(id, v, p.x, p.y));
         }
+        WM_DESTROY => { let _ = windows::Win32::System::Ole::RevokeDragDrop(h); }
         _ => return DefWindowProcW(h, m, wp, lp),
     }
     LRESULT(0)
@@ -216,6 +234,8 @@ unsafe extern "system" fn ctl_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
         WM_HOTKEY => emit(Ev::Hotkey(wp.0)),
         WM_NOTE if wp.0 == NOTE_BORN => emit(Ev::Born(lp.0)),
         WM_NOTE if wp.0 == NOTE_PRESS => emit(Ev::Press(lp.0)),
+        WM_NOTE if wp.0 == NOTE_SHRUNK => emit(Ev::Shrunk(lp.0)),
+        WM_NOTE if wp.0 == NOTE_PEEK => emit(Ev::Peek(lp.0)),
         WM_NOTE => emit(Ev::Note(wp.0)),
         // 一次删很多文件会连着来，停下来再查
         WM_BIN => { SetTimer(Some(h), app::T_BIN, 200, None); }
@@ -253,6 +273,7 @@ fn shutdown_clean(keep_shots: bool) {
     }
     // 先放下界面（释放占位），再停托盘，最后恢复任务栏
     let a = APP.with(|a| a.try_borrow_mut().ok().and_then(|mut a| a.take()));
+    fade::stop();
     drop(a);
     lens::set(false, HWND::default());
     fx::stop();
@@ -264,7 +285,7 @@ fn shutdown_clean(keep_shots: bool) {
 unsafe extern "system" fn on_event(_: HWINEVENTHOOK, ev: u32, h: HWND, obj: i32, child: i32, _: u32, _: u32) {
     if obj != 0 || child != 0 || h.0.is_null() { return; }
     if ev == EVENT_OBJECT_UNCLOAKED && tasks::class_of(h) == "Windows.UI.Core.CoreWindow" {
-        if matches!(tasks::title_of(h).as_str(), "新通知" | "New notification") { emit(Ev::Toast(h.0 as isize)); }
+        if matches!(tasks::title_of(h).as_str(), "新通知" | "New notification") { emit(Ev::Toast(h.0 as isize)); } else { emit(Ev::Start); }
         return;
     }
     emit(Ev::Dirty);
@@ -274,7 +295,7 @@ unsafe extern "system" fn on_window(_: HWINEVENTHOOK, ev: u32, h: HWND, _: i32, 
     if h.0.is_null() { return; }
     let h = GetAncestor(h, GA_ROOT);
     match ev {
-        EVENT_SYSTEM_CAPTURESTART if !fx::menuish(h) && fx::on_buttons(h) => emit(Ev::Press(h.0 as isize)),
+        EVENT_SYSTEM_CAPTURESTART if !fx::menuish(h) => { fx::loosen(h); if fx::on_buttons(h) { emit(Ev::Press(h.0 as isize)); } }
         EVENT_SYSTEM_MOVESIZESTART => emit(Ev::Drag(h.0 as isize)),
         _ => {}
     }
@@ -304,7 +325,7 @@ fn main() {
     std::panic::set_hook(Box::new(|i| config::log(&format!("崩溃: {i}"))));
     match args.first().map(|s| s.as_str()) {
         Some("--plugin-host") => { jshost::main(); return; }
-        Some("--watchdog") => { if let Some(p) = args.get(1).and_then(|p| p.parse().ok()) { taskbar::watchdog(p); } return; }
+        Some("--watchdog") => { if let Some(p) = args.get(1).and_then(|p| p.parse().ok()) { taskbar::watchdog(p, args.get(2).is_some_and(|a| a == taskbar::AGAIN)); } return; }
         Some("--apps") => { unsafe { let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED); } helper::child(app::APP_ICON, args.get(1).is_some_and(|a| a == "1")); return; }
         Some("--after-update") => { lang::set(config::Config::pick_lang()); update::finish(&args[1..]); return; }
         Some("--admin-remove") => { admin::remove(); return; }
@@ -346,7 +367,8 @@ pub fn ctl_window(name: PCWSTR) -> windows::core::Result<HWND> {
 }
 
 unsafe fn run() -> windows::core::Result<()> {
-    CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()?;
+    // 接收拖放要用 OLE，单有 COM 不够
+    windows::Win32::System::Ole::OleInitialize(None)?;
     // 上次若异常退出，先还原，再取得真实的任务栏状态
     taskbar::restore(false);
     fx::rescue();

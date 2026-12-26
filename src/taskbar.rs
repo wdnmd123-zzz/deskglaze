@@ -176,21 +176,36 @@ fn alive(pid: u32, class: PCWSTR) -> bool {
     true
 }
 
+/// 卡死后由守护进程重新启动的
+pub const AGAIN: &str = "--recovered";
+/// 没有回应的次数够了没有。托盘线程卡死会拖住所有应用，三次（约半分钟）就动手；
+/// 界面线程多等一会儿：六次，约一分钟
+fn stuck(tray: u32, ui: u32) -> bool { tray >= 3 || ui >= 6 }
+/// 要不要再启动：重启过的那份十分钟内又卡死，说明重启也没用，把桌面还给系统就好
+fn again(recovered: bool, up: std::time::Duration) -> bool { !recovered || up.as_secs() >= 600 }
+
 /// 守护进程：等主进程结束（无论正常、崩溃还是被强杀），随后恢复任务栏。
-/// 托盘线程卡死会拖住所有应用，所以连续多次没有回应就结束主进程，把桌面还给系统。
-pub fn watchdog(pid: u32) {
+/// 主进程连续多次没有回应就结束它，把桌面还给系统，再重新启动。
+pub fn watchdog(pid: u32, recovered: bool) {
+    let born = std::time::Instant::now();
+    let mut revive = false;
     unsafe {
-        if let Ok(h) = OpenProcess(PROCESS_SYNCHRONIZE | PROCESS_TERMINATE, false, pid) {
+        if let Ok(h) = OpenProcess(PROCESS_SYNCHRONIZE | PROCESS_TERMINATE | PROCESS_QUERY_INFORMATION, false, pid) {
             let (mut tray, mut ui) = (0, 0);
             // 按次数而不是时长判断，睡眠期间不会误计
             while WaitForSingleObject(h, 10_000) == WAIT_TIMEOUT {
                 tray = if alive(pid, w!("Shell_TrayWnd")) { 0 } else { tray + 1 };
                 ui = if alive(pid, crate::CTL_CLASS) { 0 } else { ui + 1 };
                 if ui == 3 { crate::config::log("界面线程长时间没有回应"); }
-                if tray == 3 {
-                    crate::config::log("托盘线程卡死，结束主进程并恢复系统任务栏");
+                if stuck(tray, ui) {
+                    // 停在断点上的不算卡死
+                    let mut debug = windows::core::BOOL(0);
+                    if windows::Win32::System::Diagnostics::Debug::CheckRemoteDebuggerPresent(h, &mut debug).is_ok() && debug.as_bool() { continue; }
+                    revive = again(recovered, born.elapsed());
+                    crate::config::log(&format!("{}线程卡死，结束主进程并恢复系统任务栏{}", if tray >= 3 { "托盘" } else { "界面" }, if revive { "，随后重新启动" } else { "；刚重启过又卡死，不再重启" }));
                     let _ = TerminateProcess(h, 1);
-                    WaitForSingleObject(h, 5000);
+                    // 没结束掉就不能再开一份
+                    revive &= WaitForSingleObject(h, 5000) == WAIT_OBJECT_0;
                     break;
                 }
             }
@@ -202,9 +217,13 @@ pub fn watchdog(pid: u32) {
     crate::notify::quit();
     // Explorer 可能正在重启，多试几次
     for _ in 0..40 {
-        if !state_file().exists() { return; }
+        if !state_file().exists() { break; }
         restore(false);
         std::thread::sleep(std::time::Duration::from_millis(500));
+    }
+    if revive {
+        let r = std::env::current_exe().and_then(|e| std::process::Command::new(e).arg(AGAIN).spawn());
+        if let Err(e) = r { crate::config::log(&format!("重新启动失败: {e}")); }
     }
 }
 
@@ -216,7 +235,7 @@ pub fn spawn_watchdog() -> bool {
     use std::os::windows::process::CommandExt;
     let Ok(exe) = std::env::current_exe() else { return false };
     let mk = |flags: u32| {
-        std::process::Command::new(&exe).arg("--watchdog").arg(std::process::id().to_string()).creation_flags(flags).spawn().map(|c| GUARD.store(c.id(), std::sync::atomic::Ordering::Relaxed)).is_ok()
+        std::process::Command::new(&exe).arg("--watchdog").arg(std::process::id().to_string()).args(std::env::args().nth(1).filter(|a| a == AGAIN)).creation_flags(flags).spawn().map(|c| GUARD.store(c.id(), std::sync::atomic::Ordering::Relaxed)).is_ok()
     };
     // 尽量脱离所在作业，避免与主进程一起被结束；不允许时退回普通启动
     let ok = mk(0x0100_0008) || mk(0x0000_0008);
@@ -255,5 +274,42 @@ impl AppBar {
         self.on = false;
         let mut d = APPBARDATA { cbSize: size_of::<APPBARDATA>() as u32, hWnd: self.hwnd, ..Default::default() };
         crate::tray::direct(|| unsafe { SHAppBarMessage(ABM_REMOVE, &mut d) });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+    #[test]
+    fn revives_once() {
+        assert!(!stuck(2, 5) && stuck(3, 0) && stuck(0, 6));
+        assert!(again(false, Duration::from_secs(60)) && !again(true, Duration::from_secs(60)) && again(true, Duration::from_secs(700)));
+    }
+    #[test]
+    fn notices_a_hang() {
+        use std::sync::mpsc::channel;
+        let (up, ready) = channel();
+        let (go, wait) = channel::<()>();
+        let t = std::thread::spawn(move || unsafe {
+            let c = w!("DeskGlazeTestHang");
+            unsafe extern "system" fn p(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT { unsafe { DefWindowProcW(h, m, w, l) } }
+            RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(p), lpszClassName: c, ..Default::default() });
+            let h = CreateWindowExW(WS_EX_TOOLWINDOW, c, None, WS_POPUP, 0, 0, 0, 0, None, None, None, None).unwrap();
+            up.send(()).unwrap();
+            // 不取消息，就是卡死的样子
+            wait.recv().unwrap();
+            let mut m = MSG::default();
+            let end = std::time::Instant::now() + Duration::from_secs(3);
+            while std::time::Instant::now() < end { while PeekMessageW(&mut m, None, 0, 0, PM_REMOVE).as_bool() { DispatchMessageW(&m); } std::thread::sleep(Duration::from_millis(5)); }
+            let _ = DestroyWindow(h);
+        });
+        ready.recv().unwrap();
+        let me = std::process::id();
+        assert!(!alive(me, w!("DeskGlazeTestHang")));
+        go.send(()).unwrap();
+        assert!(alive(me, w!("DeskGlazeTestHang")));
+        assert!(alive(me, w!("DeskGlazeNoSuchClass")));
+        t.join().unwrap();
     }
 }

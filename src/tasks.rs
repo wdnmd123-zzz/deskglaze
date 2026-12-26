@@ -200,6 +200,19 @@ pub fn cloaked(h: HWND) -> u32 {
     c
 }
 
+/// 开始菜单或系统搜索开着时它的位置。通知中心、输入法等也是这个窗口类，要看是哪个程序
+pub fn start_rect() -> Option<RECT> {
+    unsafe {
+        let h = GetForegroundWindow();
+        if class_of(h) != "Windows.UI.Core.CoreWindow" || !IsWindowVisible(h).as_bool() || cloaked(h) != 0 { return None; }
+        let exe = exe_of(crate::taskbar::pid_of(h))?.to_lowercase();
+        // 新版 Windows 11 打开开始菜单时，前台是 SearchHost；Windows 10 的搜索是 SearchApp 或 SearchUI
+        if !["startmenuexperiencehost.exe", "searchhost.exe", "searchapp.exe", "searchui.exe"].contains(&exe.rsplit('\\').next()?) { return None; }
+        let mut r = RECT::default();
+        GetWindowRect(h, &mut r).ok().map(|_| r)
+    }
+}
+
 pub fn key_for(exe: &str, aumid: &str) -> String {
     if aumid.contains('!') { return aumid.to_lowercase(); }
     let e = exe.to_lowercase();
@@ -1575,6 +1588,18 @@ mod tests {
         assert!(tiny.left >= work.left && huge.bottom <= work.bottom);
     }
 
+    /// 真的打开一下开始菜单，会影响当前桌面，只手动运行：cargo test live_start -- --ignored
+    #[test]
+    #[ignore]
+    fn live_start() {
+        let wait = |want: bool| (0..30).any(|_| { std::thread::sleep(std::time::Duration::from_millis(50)); start_rect().is_some() == want });
+        assert!(start_rect().is_none());
+        keys(&[VK_CONTROL, VK_ESCAPE]);
+        let open = wait(true);
+        println!("开始菜单 {:?}", start_rect());
+        if open { keys(&[VK_ESCAPE]); }
+        assert!(open && wait(false));
+    }
     #[test]
     fn activate_moves_an_offscreen_window_back() {
         unsafe {

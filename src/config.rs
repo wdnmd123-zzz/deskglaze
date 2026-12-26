@@ -9,6 +9,8 @@ pub struct Pin {
     pub args: String,
     /// 自定义图标文件（png / jpg / ico / exe），空则用应用自带图标
     pub icon: String,
+    /// Dock 上的分组编号，相同的叠成一个；空的单独显示
+    pub group: String,
 }
 
 /// 应用面板里的分组：名称、包含项以及是否折叠
@@ -121,8 +123,8 @@ macro_rules! opts {
 
 opts! {
     flag {
-        tile = true, magnify = true, autohide = false, hide_taskbar = true, tray_host = true, own_toasts = true, previews = true, update = true,
-        apps_button = true, show_bin = true, apps_names = true, apps_tools = false, apps_junk = false, show_running = true, desk_here = false, labels = true, bounce = true, genie = true, wobble = false, click_min = true, wheel = false,
+        tile = true, magnify = true, autohide = false, hide_taskbar = true, tray_host = true, own_toasts = true, previews = true, glance = true, update = true,
+        apps_button = true, show_bin = true, apps_names = true, apps_tools = false, apps_junk = false, show_running = true, desk_here = false, labels = true, bounce = true, genie = true, panel_fx = true, wobble = false, click_min = true, wheel = false,
         bar = true, st_battery = true, st_percent = false, st_net = true, st_volume = true, st_control = true, dnd = false, admin = true,
         dock = true, lens = false, task_names = false, dot_accent = false, accent_auto = false, bar_bold = false, dim = false, hover_box = false, apps_end = false, stack = true, wins_here = true, tray_notes = true, tray_drag = false, bar_autohide = false, lunar = true, badges = false, bar_desktop = true,
     }
@@ -139,7 +141,7 @@ opts! {
     pick {
         style = FROST, 4; bar_style = 0, 5; theme = 0, 4; bar_ink = 0, 3; bar_max = 0, 4; align = 1, 3; middle = 0, 3; logo = 0, 6; toast_pos = 0, 4;
         panel_style = 0, 5; apps_style = 0, 5; apps_view = 0, 7; apps_fx = 0, 4; apps_tab = 1, 5; apps_sort = 0, 4;
-        bar_pos = 0, 2; dock_pos = 0, 3; hide_when = 0, 3; dot_style = 0, 6; icon_look = 0, 4; bar_pill = 0, 3; font = 0, 5;
+        bar_pos = 0, 2; dock_pos = 0, 3; hide_when = 0, 3; bar_hide_when = 0, 3; dot_style = 0, 6; icon_look = 0, 4; bar_pill = 0, 3; font = 0, 5;
         lang = 0, 3; palette = 0, 12; bar_user = 0, 3; bar_wheel = 0, 3; bar_dbl = 0, 4;
         hot_a = 0, 9; hot_b = 0, 9; hot_c = 0, 9; hot_d = 0, 9; media_src = 2, 3; bar_desktop_mode = 0, 3;
     }
@@ -208,6 +210,8 @@ impl Opts {
     pub fn bar_total(&self) -> f32 { if self.bar_on() { self.bar_h + 2.0 * self.bar_gap } else { 0.0 } }
     /// 自动隐藏只在被窗口挡住时发生
     pub fn dodge(&self) -> bool { self.dock_on() && self.autohide && self.hide_when > 0 }
+    /// 顶栏自动隐藏只在被窗口挡住或最大化时发生
+    pub fn bar_dodge(&self) -> bool { self.bar_on() && self.bar_autohide && self.bar_hide_when > 0 }
     /// 任务栏按窗口显示带标题的按钮
     pub fn listing(&self) -> bool { self.task_names }
     /// 顶栏放在屏幕底边（任务栏样式）
@@ -328,7 +332,7 @@ impl Config {
 
     pub fn parse(s: &str) -> Self {
         let mut c = Config { first_run: false, ..Default::default() };
-        let (mut secs, mut solid, mut styled, mut clock) = (false, false, false, false);
+        let (mut secs, mut solid, mut styled, mut clock, mut bar_hide_when) = (false, false, false, false, false);
         for l in s.trim_start_matches('\u{feff}').lines() {
             let Some((k, v)) = l.split_once('=') else { continue };
             let (k, v) = (k.trim(), v.trim());
@@ -339,6 +343,7 @@ impl Config {
             }
             if let Some((x, n)) = c.pick(k) {
                 styled |= k == "style";
+                bar_hide_when |= k == "bar_hide_when";
                 if let Some(i) = v.parse::<u8>().ok().filter(|i| *i < n) { *x = i; }
                 continue;
             }
@@ -385,15 +390,17 @@ impl Config {
                 "prefs_size" => if let Some((w, h)) = v.split_once('x') { if let (Ok(w), Ok(h)) = (w.trim().parse::<u16>(), h.trim().parse::<u16>()) { c.win = (w as f32, h as f32); } },
                 "kind" => if let Some((t, k)) = v.rsplit_once('|') { if let Ok(k) = k.parse() { c.kinds.push((t.into(), k)); } },
                 "pin" => {
-                    let mut p = v.splitn(4, '|').map(|s| s.to_string());
+                    let mut p = v.splitn(5, '|').map(|s| s.to_string());
                     if let (Some(name), Some(target)) = (p.next(), p.next()) {
-                        c.pins.push(Pin { name, target, args: p.next().unwrap_or_default(), icon: p.next().unwrap_or_default() });
+                        c.pins.push(Pin { name, target, args: p.next().unwrap_or_default(), icon: p.next().unwrap_or_default(), group: p.next().unwrap_or_default().trim().into() });
                     }
                 }
                 _ => {}
             }
         }
         if secs && !clock { c.set_secs(true); }
+        // 旧版本的自动隐藏顶栏只在窗口最大化时收起，升级后保持原行为
+        if c.bar_autohide && !bar_hide_when { c.bar_hide_when = 1; }
         c.localize();
         if solid && !styled { c.style = SOLID; c.alpha = 0.96; }
         // 同一模块只留第一次出现
@@ -434,7 +441,8 @@ impl Config {
         for p in &self.pins {
             let f = |s: &str| s.replace(['|', '\n', '\r'], " ");
             s += &format!("pin={}|{}", f(&p.name), p.target);
-            if !p.args.is_empty() || !p.icon.is_empty() { s += &format!("|{}|{}", f(&p.args), p.icon); }
+            if !p.args.is_empty() || !p.icon.is_empty() || !p.group.is_empty() { s += &format!("|{}|{}", f(&p.args), p.icon); }
+            if !p.group.is_empty() { s += &format!("|{}", f(&p.group)); }
             s.push('\n');
         }
         s
@@ -941,5 +949,47 @@ mod tests {
         assert_eq!(fmt_time("yyyy-MM-dd ddd HH:mm:ss", &t), "2026-12-05 周六 00:07:09");
         assert_eq!(fmt_time("M月d日 tth:mm", &t), "12月5日 上午12:07");
         assert_eq!(fmt_time("ddd {lunar}  HH:mm", &t), "周六 十月廿七  00:07");
+    }
+
+    #[test]
+    fn bar_hide_when_and_dodge() {
+        let mut c = Config::default();
+        assert_eq!(c.bar_hide_when, 0);
+        assert!(!c.bar_dodge());
+        c.bar_autohide = true;
+        assert!(!c.bar_dodge());
+        c.bar_hide_when = 1;
+        assert!(c.bar_dodge());
+        assert_eq!(Config::parse(&c.text()).bar_hide_when, 1);
+        c.bar_hide_when = 2;
+        assert!(c.bar_dodge());
+        assert_eq!(Config::parse(&c.text()).bar_hide_when, 2);
+        c.no_bar = true;
+        assert!(!c.bar_dodge());
+        c.no_bar = false;
+        c.bar = false;
+        assert!(!c.bar_dodge());
+
+        // Legacy configs with bar_autohide=1 and no bar_hide_when preserve maximize-only hiding
+        let legacy = Config::parse("bar_autohide=1");
+        assert!(legacy.bar_autohide && legacy.bar_hide_when == 1 && legacy.bar_dodge());
+        let explicit = Config::parse("bar_autohide=1\nbar_hide_when=0");
+        assert!(explicit.bar_autohide && explicit.bar_hide_when == 0 && !explicit.bar_dodge());
+    }
+}
+
+#[cfg(test)]
+mod group_tests {
+    use super::*;
+    #[test]
+    fn pin_groups_round_trip() {
+        let old = "pin=甲|C:\\a.exe\npin=乙|C:\\b.exe|-x|C:\\i.png\n";
+        let c = Config::parse(old);
+        // 旧配置原样读写，不多出东西
+        assert!(c.pins.iter().all(|p| p.group.is_empty()) && c.text().contains(old));
+        let c = Config::parse("pin=甲|C:\\a.exe|||1\npin=乙|C:\\b.exe|-x|C:\\i.png|1\n");
+        assert_eq!(c.pins.iter().map(|p| p.group.as_str()).collect::<Vec<_>>(), ["1", "1"]);
+        assert!(c.pins[0].args.is_empty() && c.pins[0].icon.is_empty() && c.pins[1].icon == "C:\\i.png");
+        assert_eq!(Config::parse(&c.text()).pins, c.pins);
     }
 }

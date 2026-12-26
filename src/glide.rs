@@ -130,6 +130,8 @@ impl Carry {
     /// 鼠标动了，等下一帧再画：一帧里动几次也只画一次
     pub fn nudge(&mut self, mouse: (f32, f32)) { self.mouse = mouse; self.dirty.set(true); }
     pub fn release(&mut self) { self.held = false; self.dirty.set(true); }
+    /// 从别处拿来的：抓着正中间，不按它原来的位置算
+    pub fn center(self) -> Carry { self.grab.set(Some((0.5, 0.5))); self }
     /// 照鼠标的位置，它的左上角该在哪；q 是它自己的位置
     pub fn want(&self, q: R) -> (f32, f32) {
         let g = self.grab.get().unwrap_or(((self.mouse.0 - q.x) / q.w, (self.mouse.1 - q.y) / q.h));
