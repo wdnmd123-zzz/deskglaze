@@ -415,17 +415,27 @@ pub fn restore_desktop_noactivate(h: isize) {
     }
 }
 
-/// 将指定窗口拉回前台；若仍处于最小化状态则先无激活还原
-pub fn focus_desktop(h: isize) {
+/// 将已还原的目标窗口拉回前台；窗口仍在异步还原途中（仍 IsIconic）时返回 false，避免二次还原导致最大化窗口被取消最大化
+pub fn focus_desktop(h: isize) -> bool {
     let w = hw(h);
     unsafe {
-        if !IsWindow(Some(w)).as_bool() || !IsWindowVisible(w).as_bool() { return; }
-        if IsIconic(w).as_bool() && !ShowWindowAsync(w, SW_SHOWNOACTIVATE).as_bool() {
-            admin::send(Op::Restore, h);
-            return;
+        if !IsWindow(Some(w)).as_bool() || !IsWindowVisible(w).as_bool() || IsIconic(w).as_bool() {
+            return false;
         }
-        if GetForegroundWindow() == w { return; }
+        if GetForegroundWindow() == w { return true; }
         if !SetForegroundWindow(w).as_bool() { SwitchToThisWindow(w, true); }
+        true
+    }
+}
+
+/// 兜底恢复原本处于最大化状态的窗口（仅在已非最小化且未最大化时调用）
+pub fn maximize_desktop(h: isize) {
+    let w = hw(h);
+    unsafe {
+        if !IsWindow(Some(w)).as_bool() || IsIconic(w).as_bool() || IsZoomed(w).as_bool() { return; }
+        if !ShowWindowAsync(w, SW_MAXIMIZE).as_bool() {
+            admin::send(Op::Max, h);
+        }
     }
 }
 

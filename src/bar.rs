@@ -201,6 +201,7 @@ fn arrange(w: [&[f32]; 3], x0: f32, x1: f32, isle: bool) -> [(f32, usize, usize)
 pub struct DeskStash {
     pub wins: Vec<isize>,
     pub focus: isize,
+    pub zoomed: Vec<isize>,
     pub prefs: bool,
     pub at: Instant,
 }
@@ -211,6 +212,8 @@ pub struct DeskSettle {
     pub focus: isize,
     pub prev_fg: isize,
     pub rescue_late: bool,
+    pub sent: Vec<isize>,
+    pub zoomed: Vec<isize>,
     pub quiet: Vec<isize>,
     pub phase: u8,
 }
@@ -259,6 +262,10 @@ fn should_refocus_desktop(cur_fg: isize, focus: isize, prev_fg: isize, order: &[
         return false;
     }
     is_shell_or_own || cur_fg == prev_fg || order.contains(&cur_fg)
+}
+
+fn should_send_restore(h: isize, is_iconic: bool, sent: &[isize]) -> bool {
+    is_iconic && !sent.contains(&h)
 }
 
 impl App {
@@ -868,11 +875,26 @@ impl App {
             if s.rescue_late {
                 for &h in s.order.iter().rev() {
                     let w = tasks::hw(h);
-                    if unsafe { IsWindow(Some(w)).as_bool() && IsIconic(w).as_bool() } {
+                    let iconic = unsafe { IsWindow(Some(w)).as_bool() && IsIconic(w).as_bool() };
+                    if should_send_restore(h, iconic, &s.sent) {
                         tasks::restore_desktop_noactivate(h);
+                        s.sent.push(h);
                     }
                 }
             }
+            s.zoomed.retain(|&h| {
+                let w = tasks::hw(h);
+                if unsafe { !IsWindow(Some(w)).as_bool() } {
+                    return false;
+                }
+                if unsafe { IsIconic(w).as_bool() } {
+                    return true;
+                }
+                if unsafe { !IsZoomed(w).as_bool() } {
+                    tasks::maximize_desktop(h);
+                }
+                false
+            });
             tasks::restack_desktop(&s.order);
             if s.focus != 0 {
                 let cur_fg = unsafe { GetForegroundWindow() }.0 as isize;
@@ -880,14 +902,18 @@ impl App {
                     || crate::taskbar::pid_of(tasks::hw(cur_fg)) == std::process::id()
                     || matches!(tasks::class_of(tasks::hw(cur_fg)).as_str(), "Progman" | "WorkerW" | "Shell_TrayWnd");
                 if should_refocus_desktop(cur_fg, s.focus, s.prev_fg, &s.order, is_shell_or_own) {
-                    tasks::focus_desktop(s.focus);
+                    let _ = tasks::focus_desktop(s.focus);
                 }
             }
         }
-        if s.phase <= 1 {
+        if s.phase == 1 {
             s.phase = 2;
             self.desk_settle = Some(s);
-            self.timer(crate::app::T_DESK_FX, 140);
+            self.timer(crate::app::T_DESK_FX, 90);
+        } else if s.phase == 2 {
+            s.phase = 3;
+            self.desk_settle = Some(s);
+            self.timer(crate::app::T_DESK_FX, 120);
         } else {
             for h in s.quiet {
                 tasks::set_transition_disabled(h, false);
@@ -932,8 +958,10 @@ impl App {
                 }
                 self.desk_mute = Some((ordered.clone(), Instant::now() + Duration::from_millis(1500)));
                 self.flash.retain(|h| !ordered.contains(h));
+                let mut sent: Vec<isize> = Vec::with_capacity(to_open.len());
                 for &h in to_open.iter().rev() {
                     tasks::restore_desktop_noactivate(h);
+                    sent.push(h);
                 }
                 let target_focus = if stash.prefs && self.prefs.as_ref().is_some_and(|p| p.min) {
                     self.home(|a| a.open_prefs());
@@ -944,32 +972,42 @@ impl App {
                     to_open.first().copied().unwrap_or(0)
                 };
                 if target_focus != 0 {
-                    tasks::focus_desktop(target_focus);
+                    let _ = tasks::focus_desktop(target_focus);
                 }
-                self.desk_settle = Some(DeskSettle { order: ordered, focus: target_focus, prev_fg, rescue_late: recent, quiet, phase: 1 });
-                self.timer(crate::app::T_DESK_FX, 50);
+                self.desk_settle = Some(DeskSettle {
+                    order: ordered,
+                    focus: target_focus,
+                    prev_fg,
+                    rescue_late: recent,
+                    sent,
+                    zoomed: stash.zoomed,
+                    quiet,
+                    phase: 1,
+                });
+                self.timer(crate::app::T_DESK_FX, 30);
             } else if !quiet.is_empty() {
-                self.desk_settle = Some(DeskSettle { quiet, phase: 2, ..Default::default() });
+                self.desk_settle = Some(DeskSettle { quiet, phase: 3, ..Default::default() });
                 self.timer(crate::app::T_DESK_FX, 140);
             }
             return;
         }
         if live.is_empty() && !prefs_vis {
             if !quiet.is_empty() {
-                self.desk_settle = Some(DeskSettle { quiet, phase: 2, ..Default::default() });
+                self.desk_settle = Some(DeskSettle { quiet, phase: 3, ..Default::default() });
                 self.timer(crate::app::T_DESK_FX, 140);
             }
             return;
         }
         let focus = pick_desktop_focus(&live, unsafe { GetForegroundWindow() }.0 as isize, self.fg);
+        let zoomed: Vec<isize> = live.iter().copied().filter(|&h| unsafe { IsZoomed(tasks::hw(h)) }.as_bool()).collect();
         for &h in &live { add_quiet(h); }
         for &h in live.iter().rev() { tasks::minimize_desktop(h); }
         if prefs_vis {
             if let Some(p) = &mut self.prefs { p.min = true; p.surf.show(false); }
             self.dirty_docks();
         }
-        self.desk_stash.insert(mon, DeskStash { wins: live, focus, prefs: prefs_vis, at: Instant::now() });
-        self.desk_settle = Some(DeskSettle { order: vec![], focus: 0, prev_fg: 0, rescue_late: false, quiet, phase: 2 });
+        self.desk_stash.insert(mon, DeskStash { wins: live, focus, zoomed, prefs: prefs_vis, at: Instant::now() });
+        self.desk_settle = Some(DeskSettle { order: vec![], focus: 0, prev_fg: 0, rescue_late: false, sent: vec![], zoomed: vec![], quiet, phase: 3 });
         self.timer(crate::app::T_DESK_FX, 180);
     }
 
@@ -1600,7 +1638,7 @@ mod tests {
     }
     #[test]
     fn desktop_focus_and_order() {
-        use super::{pick_desktop_focus, restore_order, should_refocus_desktop};
+        use super::{pick_desktop_focus, restore_order, should_refocus_desktop, should_send_restore};
         assert_eq!(pick_desktop_focus(&[10, 20, 30], 20, 30), 20);
         assert_eq!(pick_desktop_focus(&[10, 20, 30], 99, 30), 30);
         assert_eq!(pick_desktop_focus(&[10, 20, 30], 99, 88), 10);
@@ -1617,5 +1655,9 @@ mod tests {
         assert!(should_refocus_desktop(5, 30, 5, &ord, false));
         assert!(should_refocus_desktop(20, 30, 5, &ord, false));
         assert!(!should_refocus_desktop(77, 30, 5, &ord, false));
+
+        assert!(should_send_restore(10, true, &[]));
+        assert!(!should_send_restore(10, true, &[10]));
+        assert!(!should_send_restore(10, false, &[]));
     }
 }
