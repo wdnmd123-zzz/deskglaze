@@ -45,6 +45,10 @@ pub const ISLE: &str = "island";
 /// 「允许显示在灵动岛」和「活动的先后」存成这两个键；带冒号，不会和插件自己声明的设置重名
 pub const ISLE_ON: &str = ":isle";
 pub const ISLE_ORDER: &str = ":order";
+/// 官方灵动岛的设置：哪些应用的播放、进度不上岛（见 hush_list），视频要不要上岛
+pub const ISLE_NOPLAY: &str = ":noplay";
+pub const ISLE_NOJOB: &str = ":nojob";
+pub const ISLE_VIDEO: &str = ":video";
 /// 先后里代表正在播放的音乐
 pub const ISLE_MUSIC: &str = ":music";
 /// 活动有多要紧：只当小圆点、可以占住胶囊、出现时短暂弹出
@@ -61,15 +65,70 @@ fn show(e: &El, icon: u32, mut f: impl FnMut(&str) -> String) -> Option<Show> {
     let sub = f(&e.sub);
     (!line.text.is_empty() || !e.draw.is_empty()).then_some(Show { line, sub, level: e.level, w: e.w, draw: e.draw.clone(), bare: e.bare })
 }
+/// 声明式外部窗口插槽类型；当前支持托管挂载到 Shell_TrayWnd 代理下的子窗口
+#[derive(Clone, Copy, Default, PartialEq, Debug)]
+pub enum SlotKind { #[default] None, TrayChild }
+
+/// 交给托盘宿主线程的插槽声明
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SlotSpec {
+    pub id: String,
+    pub class: String,
+    pub title: String,
+    /// None = auto（默认开启经典边界以支持多插槽共存与托盘侧停靠）；Some(false) = 原生模式
+    pub classic: Option<bool>,
+    /// 单个插槽在顶栏预留的最大逻辑宽度（像素）
+    pub max_w: f32,
+}
 
 /// 设置控件；plugin.ini 里写 set=键 | 名称 | 类型 参数…
 #[derive(Clone, Debug, PartialEq)]
 pub enum Ctl { Switch, Slider { lo: f32, hi: f32, step: f32, unit: String }, Choice(Vec<(String, String)>), Color, Text }
 #[derive(Clone, Debug, PartialEq)]
-pub struct Field { pub key: String, pub name: String, pub ctl: Ctl, pub def: String }
+pub struct Field { pub key: String, pub name: String, pub ctl: Ctl, pub def: String, writable: bool }
+/// 用更宽的中间值，避免有限的上下界相减或乘 100 后溢出。细步长不能舍入到分位。
+pub fn snap(lo: f32, hi: f32, step: f32, value: f64) -> f32 {
+    let (a, b, d) = (lo as f64, hi as f64, step as f64);
+    let steps = (value.clamp(a, b) - a) / d;
+    // 常规范围保持原有 f32 的半步取整语义（例如 0.25 / 0.1）。
+    let ticks = if steps < 8_388_608.0 { (steps as f32).round() as f64 } else { steps.round() };
+    let n = (a + ticks * d).clamp(a, b);
+    let cents = |x: f32| (x * 100.0).round() / 100.0 == x;
+    let n = if cents(lo) && cents(step) { (n * 100.0).round() / 100.0 } else { n };
+    (n as f32).clamp(lo, hi) + 0.0
+}
+impl Field {
+    /// 按控件类型校验并规范化设置值
+    pub fn check(&self, v: &str) -> Option<String> {
+        Some(match &self.ctl {
+            Ctl::Switch => match v.trim() { "1" | "true" => "1", "0" | "false" => "0", _ => return None }.into(),
+            Ctl::Slider { lo, hi, step, .. } => {
+                let n = v.trim().parse::<f32>().ok().filter(|n| n.is_finite())?;
+                snap(*lo, *hi, *step, n as f64).to_string()
+            }
+            Ctl::Choice(c) => c.iter().find(|x| x.1 == v).map(|x| x.1.clone())?,
+            Ctl::Color => {
+                let s = v.trim();
+                if s.is_empty() { String::new() }
+                else if s.len() == 7 && s.starts_with('#') && s[1..].bytes().all(|b| b.is_ascii_hexdigit()) { format!("#{}", s[1..].to_ascii_uppercase()) }
+                else { return None }
+            }
+            Ctl::Text => v.chars().filter(|c| !c.is_control()).take(300).collect(),
+        })
+    }
+}
+pub fn write_key(k: &str) -> bool {
+    !k.is_empty() && k.len() <= 64 && k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+pub fn check_write(fields: &[Field], k: &str, v: &str) -> Option<String> {
+    if !write_key(k) { return None; }
+    let f = fields.iter().find(|f| f.writable && f.key == k)?;
+    if !matches!(f.ctl, Ctl::Text) && v.chars().count() > 300 { return None; }
+    f.check(v)
+}
 
 /// switch 1 ／ slider 最小 最大 步长 默认 单位 ／ choice 名称:值; 名称:值（首个为默认）／ color #0A84FF ／ text 默认内容
-fn field(s: &str) -> Option<Field> {
+pub(crate) fn field(s: &str) -> Option<Field> {
     let mut p = s.splitn(3, '|').map(str::trim);
     let (key, name, spec) = (p.next()?, p.next()?, p.next()?);
     if key.is_empty() || !key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') { return None; }
@@ -92,7 +151,24 @@ fn field(s: &str) -> Option<Field> {
         "text" => (Ctl::Text, a.to_string()),
         _ => return None,
     };
-    Some(Field { key: key.into(), name: name.chars().take(40).collect(), ctl, def })
+    Some(Field { key: key.into(), name: name.chars().take(40).collect(), ctl, def, writable: true })
+}
+
+/// 只展开清单原文中的引用。设置内容不能再次引用别的字段，导致级联替换。
+fn expand_fields(mut s: &str, vals: &[(String, String)]) -> String {
+    let mut out = String::new();
+    while let Some(i) = s.find("{@") {
+        out += &s[..i];
+        s = &s[i..];
+        if let Some((key, value)) = vals.iter().find(|(key, _)| s.starts_with(key)) {
+            out += value;
+            s = &s[key.len()..];
+        } else {
+            out += "{@";
+            s = &s[2..];
+        }
+    }
+    out + s
 }
 
 /// 选网卡的设置存成这个键
@@ -244,6 +320,12 @@ pub struct Plugin {
     /// 小字（Dock 小组件的第二行）
     pub sub: String,
     pub place: Place,
+    pub slot: SlotKind,
+    slot_bad: bool,
+    pub slot_class: String,
+    pub slot_title: String,
+    pub slot_classic: Option<bool>,
+    pub slot_max: f32,
     pub anim: bool,
     pub cover: bool,
     online: bool,
@@ -265,6 +347,8 @@ pub struct Plugin {
     base: Vec<Line>,
     pub on: bool,
     pub bar: Line,
+    /// 脚本没有显式指定图标时，清单的 icon= 会随设置变化。
+    bar_icon_from_manifest: bool,
     /// 数字都到最长时的文字，顶栏按它留宽度，数字跳动时旁边的图标不会跟着动
     pub wide: String,
     menu: Vec<Line>,
@@ -320,22 +404,37 @@ pub struct Plugin {
 impl Plugin {
     fn parse(id: &str, dir: PathBuf, src: String, sets: &[(String, String, String)]) -> Plugin { Self::parse_in(crate::lang::code(), id, dir, src, sets) }
     fn parse_in(code: &str, id: &str, dir: PathBuf, src: String, sets: &[(String, String, String)]) -> Plugin {
-        let mut p = Plugin { id: id.into(), name: id.into(), timeout: 10, memory: 128, width: 320.0, feats: vec!["volume".into(), "power".into(), "hist".into()], bg_style: 1, dir, ..Default::default() };
+        let mut p = Plugin { id: id.into(), name: id.into(), timeout: 10, memory: 128, width: 320.0, slot_max: 600.0, feats: vec!["volume".into(), "power".into(), "hist".into()], bg_style: 1, dir, ..Default::default() };
         let lines = || src.trim_start_matches('\u{feff}').lines().filter(|l| !l.starts_with('#')).filter_map(|l| l.split_once('=')).map(|(k, v)| (k.trim(), v.trim()));
         // name.en= 这样的行是某种语言的写法，有当前语言的就用它，其他语言的略过
         let mine = |k: &str| lines().any(|l| l.0.strip_suffix(code).and_then(|x| x.strip_suffix('.')) == Some(k));
-        for (_, v) in lines().filter(|l| l.0 == "set") { if p.fields.len() < 32 { p.fields.extend(field(v)); } }
+        for f in lines().filter(|l| l.0 == "set").filter_map(|l| field(l.1)) {
+            if p.fields.len() == 32 { break; }
+            if !p.fields.iter().any(|x| x.key == f.key) { p.fields.push(f); }
+        }
         // set.en 按键名替换同一项，没写的保持原样
         for (_, v) in lines().filter(|l| l.0.strip_prefix("set.") == Some(code)) { if let Some(f) = field(v) { if let Some(x) = p.fields.iter_mut().find(|x| x.key == f.key) { *x = f; } } }
+        // def=键:默认值，允许 choice 按强弱自然排序而不必把默认项放第一个；旧版主程序会自动忽略
+        for (_, v) in lines().filter(|l| l.0 == "def") {
+            if let Some((k, val)) = v.split_once(':') {
+                if let Some(f) = p.fields.iter_mut().find(|f| f.key == k.trim()) {
+                    if let Some(canon) = f.check(val.trim()) { f.def = canon; }
+                }
+            }
+        }
         // {@键} 换成设置的值；去掉引号和控制字符，避免改变命令行或菜单的结构
-        let vals: Vec<(String, String)> = p.fields.iter().map(|f| {
+        let vals: Vec<(String, String)> = p.fields.iter_mut().map(|f| {
             let v = sets.iter().find(|s| s.0 == id && s.1 == f.key).map(|s| &s.2).unwrap_or(&f.def);
-            (format!("{{@{}}}", f.key), v.chars().filter(|c| *c != '"' && !c.is_control()).collect())
+            // 不能让脚本改自己的权限、入口、替代模块或 API 版本，包括切换语言后才生效的声明。
+            let token = format!("{{@{}}}", f.key);
+            f.writable = !lines().any(|(k, v)| matches!(k.split('.').next(), Some("permissions" | "js" | "run" | "replaces" | "api")) && v.contains(&token));
+            (token, v.chars().filter(|c| *c != '"' && !c.is_control()).collect())
         }).collect();
-        for (k, v) in lines().filter(|l| l.0 != "set") {
+        let mut actions = vec![];
+        for (k, v) in lines().filter(|l| !matches!(l.0, "set" | "def")) {
             let k = match k.split_once('.') { Some(("set", _)) => continue, Some((k, c)) if c == code => k, Some(_) => continue, None if mine(k) => continue, None => k };
-            let mut v = v.to_string();
-            for (a, b) in &vals { if v.contains(a.as_str()) { v = v.replace(a.as_str(), b); } }
+            if matches!(k, "menu" | "ui") { actions.push((k, v)); continue; }
+            let v = expand_fields(v, &vals);
             let v = v.trim();
             let n = v.parse::<u32>().unwrap_or(0);
             match k {
@@ -378,15 +477,38 @@ impl Plugin {
                 "place" => p.place = match v { "dock" => Place::Dock, "island" => Place::Island, _ => Place::Bar },
                 // 1 是由脚本决定，其他是活动的内容
                 "island" => { p.isle_on = !matches!(v, "" | "0"); p.isle_t = if matches!(v, "" | "0" | "1") { None } else { crate::panel::isle(v) }; }
+                "slot" => match v {
+                    "tray_child" => { p.slot = SlotKind::TrayChild; p.slot_bad = false; }
+                    _ => { p.slot = SlotKind::None; p.slot_bad = true; }
+                },
+                "slot_class" => p.slot_class = v.chars().filter(|c| !c.is_control()).take(256).collect(),
+                "slot_title" => p.slot_title = v.chars().filter(|c| !c.is_control()).take(256).collect(),
+                "slot_classic" => p.slot_classic = match v { "1" | "true" => Some(true), "0" | "false" => Some(false), _ => None },
+                "slot_max" => if let Ok(x) = v.parse::<f32>() { if x.is_finite() { p.slot_max = x.clamp(40.0, 1200.0); } },
                 "run" => p.run = v.into(),
                 "panel" => p.panel = v.into(),
                 "width" => p.width = (n as f32).clamp(220.0, 520.0),
-                "ui" => if p.ui_t.len() < crate::panel::MAX { p.ui_t.extend(crate::panel::el(v)) },
                 "every" => p.every = v.strip_suffix('m').and_then(|m| m.trim().parse::<u32>().ok()).map(|m| m.saturating_mul(60)).unwrap_or(n),
                 "timeout" => p.timeout = n.clamp(1, 60),
                 "memory" => p.memory = n.clamp(16, 512),
-                "menu" => { let l = line(v); if p.base.len() < MENU && (l.sep || !l.text.is_empty()) { p.base.push(l) } }
                 _ => {}
+            }
+        }
+        // 等 js、permissions 都读完。脚本经设置改变的启动目标或参数也要经过 desk.open 的权限检查。
+        for (k, raw) in actions {
+            let v = expand_fields(raw, &vals);
+            let guard = |open: &str| !p.js.is_empty() && raw != v && !crate::live::may_open(&p.perms, open);
+            if k == "menu" && p.base.len() < MENU {
+                let mut l = line(&v);
+                if guard(&l.open) {
+                    let old = line(raw);
+                    if old.open != l.open || old.args != l.args { l.open.clear(); }
+                }
+                if l.sep || !l.text.is_empty() { p.base.push(l); }
+            } else if k == "ui" && p.ui_t.len() < crate::panel::MAX {
+                let Some(mut e) = crate::panel::el(&v) else { continue };
+                if guard(&e.open) && crate::panel::el(raw).is_none_or(|old| old.open != e.open || old.args != e.args) { e.open.clear(); }
+                p.ui_t.push(e);
             }
         }
         // 自己带了颜色的，不跟随配色方案和壁纸
@@ -395,16 +517,49 @@ impl Plugin {
         if has(&p, "accent") && !has(&p, "accent_auto") { p.looks.push(("accent_auto".into(), "0".into())); }
         p.isle_ok = !sets.iter().any(|s| s.0 == id && s.1 == ISLE_ON && s.2 == "0");
         // 用到网速的都能选网卡，清单里不用写；自己声明了同名设置的不管
-        if lines().any(|l| l.1.contains("{down}") || l.1.contains("{up}")) && !p.fields.iter().any(|f| f.key == NIC) {
+        let network = |v: &str| v.contains("{down}") || v.contains("{up}");
+        if (lines().any(|(k, v)| k != "def" && network(v)) || p.fields.iter().any(|f| network(&f.def))) && !p.fields.iter().any(|f| f.key == NIC) {
             p.nic = Some(sets.iter().find(|s| s.0 == id && s.1 == NIC).map(|s| s.2.clone()).unwrap_or_default());
         }
         // 0 = 只运行一次；脚本最快 5 秒一次
         if p.every > 0 { p.every = p.every.clamp(if p.run.is_empty() { 1 } else { 5 }, 86400); }
         // 两种都写了听 JS 的：以前的版本不认识 js=，会用 run=
         if !p.js.is_empty() { p.run.clear(); } else { p.search = false; }
+        if p.slot == SlotKind::TrayChild {
+            p.place = Place::Bar;
+            if !p.run.is_empty() && p.every > 0 {
+                #[cfg(not(test))]
+                crate::config::log(&format!("插件 {id}: 声明式插槽仅支持一次性 run=（every=0），已忽略定时周期"));
+                p.every = 0;
+            }
+        }
+        p.err = p.slot_err();
         p.ui_t = crate::panel::tidy(std::mem::take(&mut p.ui_t));
         p.src = src;
         p
+    }
+    /// 插槽配置本身是否有错误（用于与一次性 run= 的运行时错误区分开）
+    pub fn slot_err(&self) -> String {
+        if self.slot_bad { t!("slot.bad").into() }
+        else if self.slot == SlotKind::TrayChild && self.slot_class.is_empty() { t!("slot.no.class").into() }
+        else { String::new() }
+    }
+    /// 是否为声明式托盘子窗口插槽插件
+    pub fn is_slot(&self) -> bool { self.slot == SlotKind::TrayChild }
+    /// 是否为有效的可托管插槽声明
+    pub fn slot_spec(&self) -> Option<SlotSpec> {
+        (self.on && self.slot == SlotKind::TrayChild && !self.slot_class.is_empty()).then(|| SlotSpec {
+            id: self.id.clone(), class: self.slot_class.clone(), title: self.slot_title.clone(), classic: self.slot_classic, max_w: self.slot_max,
+        })
+    }
+    /// 声明式插槽是否配置了有效的一次性启动命令
+    pub fn slot_run(&self) -> bool {
+        self.slot == SlotKind::TrayChild && !self.slot_bad && !self.slot_class.is_empty() && !self.run.is_empty()
+    }
+    /// 当前运行条件下是否允许被调度（插槽插件要求顶栏与托盘接管同时开启）
+    fn runnable(&self, bar: bool, tray: bool, isle: bool) -> bool {
+        if self.slot_bad { return false; }
+        if self.is_slot() { bar && tray && self.slot_run() } else { self.wanted(bar, isle) }
     }
     /// 设置现在的值：改过的，或者默认值
     fn vals(&self, sets: &[(String, String, String)]) -> Vec<(String, String)> {
@@ -419,18 +574,28 @@ impl Plugin {
     /// JS 插件改设置时不重新载入：清单重新读，正在显示的东西接着用
     fn keep(&mut self, o: &mut Plugin) {
         macro_rules! same { ($($k:ident)*) => { $(std::mem::swap(&mut self.$k, &mut o.$k);)* } }
-        same!(on bar sub menu ctl ui raw raw_ui until isle raw_isle isle_until popped space said say_icon err fails next);
+        same!(on bar bar_icon_from_manifest sub menu ctl ui raw raw_ui until isle raw_isle isle_until popped space said say_icon err fails next);
+        if self.bar_icon_from_manifest { self.bar.icon = self.icon; }
     }
     fn may(&self, p: &str) -> bool { self.perms.iter().any(|x| x == p) }
     /// 有没有自己的程序：定时运行的脚本，或者 JS
     pub fn alive(&self) -> bool { !self.run.is_empty() || !self.js.is_empty() }
     /// 内容来自正在播放的音乐：由媒体事件驱动，没有音乐时隐藏
-    pub fn music(&self) -> bool { self.cover || self.anim || self.js.is_empty() && MUSIC.iter().any(|m| self.text.contains(m) || self.sub_t.contains(m) || self.value.contains(m)) }
+    pub fn music(&self) -> bool { !self.is_slot() && !self.slot_bad && (self.cover || self.anim || self.js.is_empty() && MUSIC.iter().any(|m| self.text.contains(m) || self.sub_t.contains(m) || self.value.contains(m))) }
     /// 有没有可以调整的设置
     pub fn has_prefs(&self) -> bool { !self.fields.is_empty() || self.nic.is_some() || self.isle_on }
+    /// 校验脚本回写的设置项：只认 plugin.ini 中声明过的字段，并按控件类型规范化
+    pub fn check_set(&self, k: &str, v: &str) -> Option<String> {
+        check_write(&self.fields, k, v)
+    }
+    fn queue_set(&self, out: &mut Vec<(String, String, String)>, k: String, v: &str) {
+        let Some(v) = self.check_set(&k, v) else { return };
+        if let Some(old) = out.iter_mut().find(|x| x.0 == self.id && x.1 == k) { old.2 = v; }
+        else if out.len() < crate::live::QUEUE { out.push((self.id.clone(), k, v)); }
+    }
     /// 这个程序太旧，满足不了它
     pub fn too_new(&self) -> bool { above(self.api) }
-    pub fn visible(&self) -> bool { self.on && (!self.bar.text.is_empty() || self.bar.icon != 0) && !self.plain() }
+    pub fn visible(&self) -> bool { self.on && !self.is_slot() && (!self.bar.text.is_empty() || self.bar.icon != 0) && !self.plain() }
     /// 只是一套主题：没有程序、文字和面板，不占地方
     fn plain(&self) -> bool { !self.looks.is_empty() && !self.alive() && self.text.is_empty() && self.panel.is_empty() && self.err.is_empty() }
     pub fn has_bg(&self) -> bool { self.bg_alpha > 0.0 && self.bg_style != 0 }
@@ -507,7 +672,8 @@ impl Plugin {
     /// 换上顶栏内容；含 {left:…} 的留着原文
     fn put_bar(&mut self, mut b: Line, now: u64) {
         self.raw = if b.text.contains("{left:") { b.text.clone() } else { String::new() };
-        if b.icon == 0 && !b.text.is_empty() { b.icon = self.icon; }
+        self.bar_icon_from_manifest = b.icon == 0 && !b.text.is_empty();
+        if self.bar_icon_from_manifest { b.icon = self.icon; }
         (self.bar, self.until) = (b, 0);
         self.count(now);
     }
@@ -571,12 +737,13 @@ impl Plugin {
         self.acts.clear();
         self.ran = None;
         self.bar = Line::default();
+        self.bar_icon_from_manifest = false;
         self.sub.clear();
         self.menu.clear();
-        self.err.clear();
+        self.err = self.slot_err();
         self.fails = 0;
         self.warm = false;
-        self.next = self.on.then(Instant::now);
+        self.next = (self.on && !self.slot_bad && (!self.is_slot() || self.slot_run())).then(Instant::now);
     }
 }
 
@@ -836,7 +1003,7 @@ pub fn user_dir() -> PathBuf { crate::config::dir().join("plugins") }
 pub fn data_dir(id: &str) -> PathBuf { crate::config::dir().join("plugins-data").join(id) }
 
 #[derive(Default)]
-pub struct Host { pub list: Vec<Plugin>, pub live: crate::live::Link, /** 插件要打开的东西 */ pub opens: Vec<(String, String)>, pub seek: crate::seek::Seek, s: Sampler, sets: Vec<(String, String, String)>, /** 等着弹的提醒，每个插件只留最新一条 */ says: Vec<crate::notify::Note>, /** 等着在灵动岛上弹出的插件 */ pub pops: Vec<String>, /** 图层要改的 */ pub puts: Vec<(String, crate::layer::Put)>, /** 刚重新载入的 */ pub born: Vec<String> }
+pub struct Host { pub list: Vec<Plugin>, pub live: crate::live::Link, /** 插件要打开的东西 */ pub opens: Vec<(String, String)>, /** 脚本回写的设置：(插件, 键, 规范值) */ pub sets_out: Vec<(String, String, String)>, pub seek: crate::seek::Seek, s: Sampler, sets: Vec<(String, String, String)>, /** 等着弹的提醒，每个插件只留最新一条 */ says: Vec<crate::notify::Note>, /** 等着在灵动岛上弹出的插件 */ pub pops: Vec<String>, /** 图层要改的 */ pub puts: Vec<(String, crate::layer::Put)>, /** 刚重新载入的 */ pub born: Vec<String> }
 
 impl Host {
     /// 启用着的官方灵动岛
@@ -856,19 +1023,26 @@ impl Host {
         for e in std::fs::read_dir(user_dir()).into_iter().flatten().flatten() {
             let id = e.file_name().to_string_lossy().to_string();
             let Ok(src) = std::fs::read_to_string(e.path().join("plugin.ini")) else { continue };
-            let kept = old.iter().position(|p| p.id == id && p.src == src).map(|i| old.swap_remove(i));
+            let kept = old.iter().position(|p| p.id == id && p.src == src && (!force || p.js.is_empty())).map(|i| old.swap_remove(i));
             self.list.push(kept.unwrap_or_else(|| Plugin::parse(&id, e.path(), src, &c.sets)));
+        }
+        for p in old {
+            self.live.forget_sets(&p.id);
+            self.sets_out.retain(|s| s.0 != p.id);
         }
         self.list.sort_by(|a, b| a.id.cmp(&b.id));
         self.sync(&c.plugins, force);
     }
     /// 设置变了：只重新载入受影响的插件
-    pub fn set(&mut self, sets: &[(String, String, String)]) {
-        if self.sets == sets { return; }
+    pub fn set(&mut self, sets: &[(String, String, String)]) -> bool {
+        if self.sets == sets { return false; }
+        let mut layout = false;
         let of = |v: &[(String, String, String)], id: &str| v.iter().filter(|s| s.0 == id).cloned().collect::<Vec<_>>();
         for p in &mut self.list {
             if of(sets, &p.id) == of(&self.sets, &p.id) { continue; }
             let mut n = Plugin::parse(&p.id, p.dir.clone(), std::mem::take(&mut p.src), sets);
+            layout |= n.looks != p.looks || n.shape != p.shape || n.place != p.place || n.replaces != p.replaces
+                || n.name != p.name || n.icon != p.icon || n.isle_on != p.isle_on;
             if self.live.has(&p.id) {
                 n.keep(p);
                 let v = n.vals(sets);
@@ -881,12 +1055,35 @@ impl Host {
             *p = n;
         }
         self.sets = sets.to_vec();
+        layout
     }
     pub fn sync(&mut self, on: &[String], force: bool) {
         for p in &mut self.list {
             let want = on.contains(&p.id);
-            if want != p.on || force { p.on = want; p.reset(); }
+            if want != p.on || force {
+                self.live.forget_sets(&p.id);
+                self.sets_out.retain(|s| s.0 != p.id);
+                p.on = want;
+                p.reset();
+            }
         }
+    }
+    pub fn reset_sets(&mut self, id: &str) {
+        self.sets_out.retain(|s| s.0 != id);
+        if let Some(p) = self.list.iter().find(|p| p.id == id) { self.live.reset(id, &p.fields); }
+    }
+    /// 每个插件最多 32 个声明字段，收件队列已按实例、键合并并限制总数。
+    pub fn writeback(&mut self, c: &mut crate::config::Config, editing: impl Fn(&str, &str) -> bool) -> bool {
+        let mut dirty = false;
+        for (id, k, v) in self.sets_out.drain(..) {
+            if editing(&id, &k) { continue; }
+            let Some(p) = self.list.iter().find(|p| p.on && p.id == id && !p.js.is_empty()) else { continue };
+            let Some(f) = p.fields.iter().find(|f| f.key == k) else { continue };
+            if c.val(&id, &k).unwrap_or(&f.def) == v { continue; }
+            c.put(&id, &k, v);
+            dirty = true;
+        }
+        dirty
     }
     /// 启用的插件要的外观，照启用的先后
     pub fn looks(&self, on: &[String]) -> Vec<crate::config::Look> {
@@ -909,6 +1106,10 @@ impl Host {
         v.sort_by_key(|i| order.iter().position(|o| *o == self.list[*i].id).unwrap_or(usize::MAX));
         v
     }
+    /// 当前所有启用的有效托盘子窗口插槽声明（按插件 ID 排序）
+    pub fn slots(&self) -> Vec<SlotSpec> { self.list.iter().filter_map(Plugin::slot_spec).collect() }
+    /// 是否存在任意启用的有效托盘子窗口插槽（无分配）
+    pub fn has_slots(&self) -> bool { self.list.iter().any(|p| p.on && p.slot == SlotKind::TrayChild && !p.slot_class.is_empty()) }
     /// (需要媒体信息, 需要歌词, 允许联网查歌词)
     pub fn media_needs(&self) -> (bool, bool, bool) {
         let v = || self.list.iter().filter(|p| p.on && p.music());
@@ -950,12 +1151,12 @@ impl Host {
     /// 面板关上了
     pub fn hide(&mut self, id: &str) { self.live.event(id, "hide", "{}"); }
     pub fn refresh(&mut self, id: &str) {
-        if let Some(p) = self.list.iter_mut().find(|p| p.id == id && p.on) { p.fails = 0; p.next = Some(Instant::now()); }
+        if let Some(p) = self.list.iter_mut().find(|p| p.id == id && p.on && !p.slot_bad && (!p.is_slot() || p.slot_run())) { p.fails = 0; p.next = Some(Instant::now()); }
     }
     /// 面板打开了：内容超过一分钟没更新就重新运行
     pub fn show(&mut self, id: &str) {
         self.live.event(id, "show", "{}");
-        if let Some(p) = self.list.iter_mut().find(|p| p.id == id && p.on && !p.run.is_empty() && !p.busy) {
+        if let Some(p) = self.list.iter_mut().find(|p| p.id == id && p.on && !p.slot_bad && !p.is_slot() && !p.run.is_empty() && !p.busy) {
             if p.ran.is_none_or(|t| t.elapsed() > Duration::from_secs(60)) { p.fails = 0; p.next = Some(Instant::now()); }
         }
     }
@@ -981,21 +1182,21 @@ impl Host {
     /// 面板里点了按钮或按了回车：带着动作重新运行脚本
     pub fn act(&mut self, ui: HWND, id: &str, act: &str, text: &str) {
         if self.live.has(id) { return self.live.event(id, "act", &crate::live::object([("act", act), ("text", text)])); }
-        let Some(p) = self.list.iter_mut().find(|p| p.id == id && p.on && !p.run.is_empty()) else { return };
+        let Some(p) = self.list.iter_mut().find(|p| p.id == id && p.on && !p.slot_bad && !p.is_slot() && !p.run.is_empty()) else { return };
         p.fails = 0;
         if p.acts.len() < 8 { p.acts.push_back((act.into(), text.chars().filter(|c| !c.is_control()).take(200).collect())); }
         p.next_act(ui.0 as isize);
     }
     /// 执行到期的插件，返回 [顶栏, Dock, 灵动岛] 的内容是否变化
-    pub fn tick(&mut self, ui: HWND, saver: bool, bar: bool) -> [bool; 3] {
+    pub fn tick(&mut self, ui: HWND, saver: bool, bar: bool, tray: bool) -> [bool; 3] {
         // 相近的到期时间合并处理，减少唤醒
         let (due, now) = (Instant::now() + Duration::from_millis(250), unix());
         let mut changed = [false; 3];
         let isle = self.isle().is_some();
-        let keep: Vec<&str> = self.list.iter().filter(|p| p.on && !p.js.is_empty() && !p.too_new() && p.wanted(bar, isle)).map(|p| p.id.as_str()).collect();
+        let keep: Vec<&str> = self.list.iter().filter(|p| p.on && !p.js.is_empty() && !p.too_new() && p.runnable(bar, tray, isle)).map(|p| p.id.as_str()).collect();
         self.live.keep(&keep);
-        // 顶栏没放「插件」模块时，顶栏类插件不运行；还要上灵动岛的照常
-        for p in self.list.iter_mut().filter(|p| p.on && p.wanted(bar, isle)) {
+        // 顶栏没放「插件」模块时，顶栏类插件不运行；还要上灵动岛的照常；插槽插件仅在顶栏与托盘接管同时开启时执行一次性 run=
+        for p in self.list.iter_mut().filter(|p| p.on && p.runnable(bar, tray, isle)) {
             // 脚本自己约的时间不能提前，也不受省电模式影响；正忙着就等这次的输出，它会给出新的时间
             let wake = !p.busy && p.due(now) == Some(0);
             let timed = p.next.is_some_and(|t| t <= due);
@@ -1011,7 +1212,7 @@ impl Host {
                 p.next = None;
                 p.space.clear();
                 self.born.push(p.id.clone());
-                if let Err(e) = self.live.load(ui.0 as isize, &p.id, &p.load_msg(&self.sets)) { p.fails = 3; p.err = e; changed[p.place as usize] = true; }
+                if let Err(e) = self.live.load(ui.0 as isize, &p.id, &p.load_msg(&self.sets), &p.fields) { p.fails = 3; p.err = e; changed[p.place as usize] = true; }
                 continue;
             }
             if !timed && !wake { continue; }
@@ -1068,9 +1269,9 @@ impl Host {
         changed
     }
     /// 距离下次到期的毫秒数：定时运行、脚本约的时间、看得见的倒计时走下一秒
-    pub fn wait(&self, bar: bool, seen: [bool; 3]) -> Option<u32> {
+    pub fn wait(&self, bar: bool, tray: bool, seen: [bool; 3]) -> Option<u32> {
         let (now, isle) = (unix(), self.isle().is_some());
-        self.list.iter().filter(|p| p.on && p.wanted(bar, isle)).flat_map(|p| [
+        self.list.iter().filter(|p| p.on && p.runnable(bar, tray, isle)).flat_map(|p| [
             p.next.map(|t| t.saturating_duration_since(Instant::now()).as_millis() as u64),
             // 运行完会重新安排
             p.due(now).filter(|_| !p.busy),
@@ -1093,6 +1294,20 @@ impl Host {
             (p.busy, p.acting) = (false, false);
             let waking = std::mem::take(&mut p.waking);
             if !p.on { continue; }
+            if p.is_slot() {
+                p.ran = Some(Instant::now());
+                let prev = std::mem::replace(&mut p.err, String::new());
+                match r {
+                    Ok(_) => { p.fails = 0; }
+                    Err(e) => {
+                        p.err = e;
+                        #[cfg(not(test))]
+                        crate::config::log(&format!("插件 {id}: {}", p.err));
+                    }
+                }
+                if p.err != prev { changed = true; }
+                continue;
+            }
             changed = true;
             match r {
                 Ok(s) => {
@@ -1121,13 +1336,14 @@ impl Host {
         for m in self.live.take() {
             let Some((at, p)) = self.list.iter_mut().enumerate().find(|(_, p)| p.id == m.id && p.on && !p.js.is_empty()) else { continue };
             // 搜索结果只影响应用面板，不用重画别处
-            changed |= !matches!(m.what, What::Found(..) | What::Layer(..));
+            changed |= !matches!(m.what, What::Found(..) | What::Layer(..) | What::Set(..));
             match m.what {
                 What::Found(n, l) => if p.search { self.seek.put(n, at, p, l.into_iter().filter(|f| crate::live::may_open(&p.perms, &f.open)).collect()); },
                 What::Out(o) => { p.err.clear(); if p.put(*o, isle) { self.pops.push(p.id.clone()); } }
                 What::Layer(l) => if p.may("layer") { self.puts.push((p.id.clone(), l)); },
                 What::Note(t, s, i) => if let Some(n) = p.note(t, s, i) { self.says.retain(|n| n.aumid != p.id); self.says.push(n); },
                 What::Open(t, a) => if crate::live::may_open(&p.perms, &t) && self.opens.len() < 4 { self.opens.push((t, a)); },
+                What::Set(_, k, v) => p.queue_set(&mut self.sets_out, k, &v),
                 What::Log(l, t) => crate::plog::add(&p.id, if matches!(l.as_str(), "warn" | "error") { &l } else { "info" }, &t),
                 What::Err(e) => {
                     crate::config::log(&format!("插件 {}: {e}", p.id));
@@ -1255,33 +1471,33 @@ mod tests {
         let mut h = Host::default();
         h.list.push(Plugin { on: true, ..Plugin::parse("wakes", "C:\\p".into(), "name=甲\nrun=no-such-program-x\nicon=E916".into(), &[]) });
         let (none, all) = ([false; 3], [true; 3]);
-        assert_eq!(h.wait(true, all), None);
+        assert_eq!(h.wait(true, true, all), None);
         // 倒计时看得见才每秒醒；不改动别的变量
         let end = unix() / 1000 + 100;
         feed(&mut h, &format!("{{left:{end}}} {{cpu}}\n===\nbar a | value={{left:{end}:200}}\nwake {end}"));
         assert!(h.list[0].bar.text.starts_with("01:") && h.list[0].bar.text.ends_with(" {cpu}"), "{}", h.list[0].bar.text);
         assert!(h.list[0].els()[0].value.parse::<f32>().is_ok_and(|v| (49.0..=50.0).contains(&v)));
-        assert!(h.counting() && h.wait(true, all).unwrap() <= 1005 && h.view("wakes").unwrap() <= 1005);
-        assert!((98_000..=100_000).contains(&h.wait(true, none).unwrap()) && h.wait(false, all).is_none());
+        assert!(h.counting() && h.wait(true, true, all).unwrap() <= 1005 && h.view("wakes").unwrap() <= 1005);
+        assert!((98_000..=100_000).contains(&h.wait(true, true, none).unwrap()) && h.wait(false, true, all).is_none());
         // 没到时间不运行；每次输出都会换掉上次约的
-        assert_eq!((h.tick(HWND::default(), false, true), h.list[0].busy), ([false; 3], false));
+        assert_eq!((h.tick(HWND::default(), false, true, true), h.list[0].busy), ([false; 3], false));
         feed(&mut h, &format!("{{left:{}}}\n===\ntext a", end - 200));
-        assert_eq!((h.list[0].bar.text.clone(), h.wait(true, all), h.view("wakes")), ("00:00".into(), None, None));
+        assert_eq!((h.list[0].bar.text.clone(), h.wait(true, true, all), h.view("wakes")), ("00:00".into(), None, None));
         // 过去的时间：先立即补一次，之后至少隔 5 秒。忙的时候不催
         feed(&mut h, "a\n===\nwake 5");
-        assert_eq!(h.wait(true, all), Some(20));
+        assert_eq!(h.wait(true, true, all), Some(20));
         h.list[0].busy = true;
-        assert_eq!(h.wait(true, all), None);
+        assert_eq!(h.wait(true, true, all), None);
         h.list[0].busy = false;
         (h.list[0].wake, h.list[0].woke) = (0, Some(Instant::now()));
         feed(&mut h, "a\n===\nwake 5");
-        assert!((4000..=5000).contains(&h.wait(true, all).unwrap()));
-        h.tick(HWND::default(), false, true);
+        assert!((4000..=5000).contains(&h.wait(true, true, all).unwrap()));
+        h.tick(HWND::default(), false, true, true);
         assert!(!h.list[0].busy);
         // 约好的那次失败了会再试，连续三次停下
         for n in 1..=3 {
             h.list[0].failed("坏".into(), true);
-            assert_eq!(h.wait(true, all).is_some(), n < 3);
+            assert_eq!(h.wait(true, true, all).is_some(), n < 3);
         }
         // 提醒：只留最新一条，标明来自插件；停用后作废，约的时间也取消
         feed(&mut h, "a\n===\nnotify 甲");
@@ -1289,9 +1505,9 @@ mod tests {
         let n = h.say().unwrap();
         assert!(n.title == "乙" && n.app.contains('甲') && n.plug() == Some("wakes") && h.say().is_none() && h.list[0].say_icon == 0xE916);
         feed(&mut h, "a\n===\nnotify 丙\nwake 99999999999");
-        assert_eq!(h.wait(true, all), Some(86_400_000));
+        assert_eq!(h.wait(true, true, all), Some(86_400_000));
         h.sync(&[], false);
-        assert!(h.say().is_none() && h.wait(true, all).is_none());
+        assert!(h.say().is_none() && h.wait(true, true, all).is_none());
         // 灵动岛：没写 island 就下岛；倒计时只在岛看得见时走
         let mut h = Host::default();
         h.list.push(Plugin { on: true, ..Plugin::parse("wakes", "C:\\p".into(), "name=甲\nrun=no-such-program-x\nicon=E916\nisland=1".into(), &[]) });
@@ -1301,9 +1517,9 @@ mod tests {
         let p = &h.list[0];
         assert!(p.isle_bar().text.starts_with("专注 01:") && p.isle_bar().icon == 0xE916 && p.isle_bar().value.is_some_and(|v| v == 49 || v == 50) && p.isle_sub() == "第一个");
         assert_eq!((p.on_isle(), p.bar.text.as_str()), (Some(Level::Active), "a"));
-        assert!(h.counting() && h.wait(true, all).unwrap() <= 1005 && h.wait(true, none).is_none() && h.pops.is_empty());
+        assert!(h.counting() && h.wait(true, true, all).unwrap() <= 1005 && h.wait(true, true, none).is_none() && h.pops.is_empty());
         // 顶栏没有「插件」模块也照常
-        assert!(h.wait(false, all).is_some());
+        assert!(h.wait(false, true, all).is_some());
         feed(&mut h, "a\n===\ntext b");
         assert_eq!((h.list[0].on_isle(), h.counting()), (None, false));
         // 要紧的弹一下，内容不变不重复；离开后再来可以再弹，但次数有限
@@ -1316,7 +1532,7 @@ mod tests {
         // 主人不让它上岛
         feed(&mut h, &format!("a\n===\nisland {{left:{end}}}"));
         h.list[0].isle_ok = false;
-        assert!(h.list[0].on_isle().is_none() && h.wait(true, all).is_none());
+        assert!(h.list[0].on_isle().is_none() && h.wait(true, true, all).is_none());
     }
     #[test]
     fn isles() {
@@ -1330,7 +1546,7 @@ mod tests {
         let p = |id: &str, src: &str, sets: &[(String, String, String)]| Plugin { on: true, ..Plugin::parse(id, PathBuf::new(), src.into(), sets) };
         let mut h = Host { list: vec![p("a", "text=x\nisland={self} MB | level=passive\nplace=dock", &[])], ..Default::default() };
         h.list[0].next = Some(Instant::now());
-        assert!(h.tick(HWND::default(), false, false)[2] && h.list[0].isle_bar().text.ends_with(" MB") && h.list[0].on_isle() == Some(Level::Passive));
+        assert!(h.tick(HWND::default(), false, false, true)[2] && h.list[0].isle_bar().text.ends_with(" MB") && h.list[0].on_isle() == Some(Level::Passive));
         // 老写法只当小圆点；官方的灵动岛自己不算
         let old = Plugin { bar: line("甲"), ..p("b", "place=island\ntext=甲", &[]) };
         assert_eq!((old.on_isle(), old.isle_sub()), (Some(Level::Passive), "b"));
@@ -1448,7 +1664,6 @@ mod tests {
     }
     #[test]
     fn gbk() { assert_eq!(from_cp(&[0xC4, 0xE3, 0xBA, 0xC3], 936), "你好"); }
-
     #[test]
     fn languages() {
         let s = "name=网速\nname.en=Speed\ndesc=说明\nmenu=甲 | open=a\nmenu=乙 | open=b\nmenu.en=One | open=a\nset=n | 显示 | choice 甲:{down}; 乙:{up}\nset=k | 间隔 | slider 1 9 1 2 秒\nset.en=n | Show | choice A:{down}; B:{up}\ntext={@n}\ntext.fr=x\n";
@@ -1459,7 +1674,6 @@ mod tests {
         assert_eq!((e.fields.len(), e.fields[0].name.as_str(), e.fields[1].name.as_str()), (2, "Show", "间隔"));
         assert_eq!((z.text.as_str(), e.text.as_str(), f.text.as_str(), f.name.as_str()), ("{up}", "{up}", "x", "网速"));
     }
-
     #[test]
     fn bar_style() {
         let s = "name=歌词\ncolor={@color}\ncolor_custom={@hex}\nfont={@font}\nbold={@bold}\nmax_w={@max_w}\nbg={@bg}\nbg_custom={@bg_hex}\nbg_alpha={@bg_alpha}\nbg_style={@bg_style}\npad_y={@pad_y}\nclick={@click}\nzone={@zone}\nlyric_offset={@lyric_offset}\nset=color | 颜色 | color\nset=hex | 自定义 | text\nset=font | 字号 | slider 10 24 1 14 px\nset=bold | 加粗 | switch 0\nset=max_w | 宽度 | slider 160 800 20 420 px\nset=bg | 底色 | color\nset=bg_hex | 自定义底色 | text\nset=bg_alpha | 透明度 | slider 0 100 5 0 %\nset=bg_style | 样式 | choice 液态玻璃:glass; 柔和磨砂:frost; 纯色:solid; 无:none\nset=pad_y | 边距 | slider 2 14 1 6 px\nset=click | 点击 | choice 播放 / 暂停::playpause; 菜单:\nset=zone | 位置 | choice 居中:center; 左侧:left; 右侧:right; 自动:auto\nset=lyric_offset | 偏移 | slider -2000 2000 50 0 ms\n";
@@ -1506,5 +1720,151 @@ mod tests {
             ("lyrics".into(), "zone".into(), "right".into()),
         ]);
         assert_eq!((p4.bg_style, p4.zone), (3, Some(2)));
+    }
+
+    #[test]
+    fn slot_manifest() {
+        let mut p = Plugin::parse_in("zh", "a", "C:\\p".into(), "name=M\nslot=tray_child\nslot_class=FooMonitor\nslot_title=Foo\nslot_classic=0\nslot_max=9999\nevery=1".into(), &[]);
+        assert!(p.is_slot() && p.err.is_empty() && p.slot_classic == Some(false) && p.slot_max == 1200.0);
+        assert!(p.slot_spec().is_none());
+        p.on = true;
+        p.reset();
+        assert!(p.next.is_none() && !p.visible());
+        let mut bad = Plugin::parse_in("zh", "b", "C:\\p".into(), "slot=tray_child".into(), &[]);
+        assert!(bad.is_slot() && !bad.err.is_empty());
+        bad.on = true;
+        bad.reset();
+        assert!(bad.slot_spec().is_none() && !bad.err.is_empty());
+        let unknown = Plugin::parse_in("zh", "u", "C:\\p".into(), "slot=bogus\nplace=dock\nrun=cmd.exe".into(), &[]);
+        assert!(!unknown.is_slot() && !unknown.err.is_empty() && !unknown.runnable(true, true, true));
+        let docked = Plugin::parse_in("zh", "d", "C:\\p".into(), "slot=tray_child\nslot_class=D\nplace=dock\nrun=cmd.exe\nevery=10\ncover=1".into(), &[]);
+        assert!(docked.place == Place::Bar && docked.slot_run() && docked.every == 0 && docked.err.is_empty() && !docked.music());
+        assert!(docked.runnable(true, true, true) && !docked.runnable(false, true, true) && !docked.runnable(true, false, true));
+        let mut mh = Host::default();
+        mh.list = vec![docked.clone()];
+        mh.sync(&["d".into()], false);
+        assert!(!mh.media_needs().0);
+        mh.list[0].next = None;
+        mh.media_changed();
+        assert!(mh.list[0].next.is_none());
+        let mut h = Host::default();
+        h.list = vec![p, bad, Plugin::parse_in("zh", "c", "C:\\p".into(), "slot=tray_child\nslot_class=BarMonitor\nslot_max=10".into(), &[])];
+        h.sync(&["a".into(), "b".into(), "c".into()], false);
+        assert!(h.has_slots());
+        let slots = h.slots();
+        assert_eq!(slots.len(), 2);
+        assert_eq!((slots[0].id.as_str(), slots[0].class.as_str(), slots[0].title.as_str(), slots[0].classic), ("a", "FooMonitor", "Foo", Some(false)));
+        assert_eq!((slots[1].id.as_str(), slots[1].max_w, slots[1].classic), ("c", 40.0, None));
+        assert!(h.wait(true, true, [true; 3]).is_none());
+    }
+    #[test]
+    fn writeback_limit_is_not_shared_by_the_first_two_plugins() {
+        let src = (0..32).map(|i| format!("set=k{i} | {i} | switch 0\n")).collect::<String>();
+        let mut out = vec![];
+        for id in 0..10 {
+            let p = Plugin::parse(&id.to_string(), PathBuf::new(), src.clone(), &[]);
+            for i in 0..32 { p.queue_set(&mut out, format!("k{i}"), "true"); }
+            p.queue_set(&mut out, "k0".into(), "false");
+            p.queue_set(&mut out, "k0".into(), "invalid");
+        }
+        assert_eq!(out.len(), crate::live::QUEUE);
+        assert_eq!(out[32], ("1".into(), "k0".into(), "0".into()));
+        assert_eq!(out.last().unwrap().2, "1");
+    }
+
+    #[test]
+    fn writeback_is_scoped_to_the_edited_key() {
+        let mut h = Host::default();
+        let mut c = crate::config::Config::default();
+        let src = "js=main.js\nset=text | 文 | text abc\nset=n | 数 | slider 1 5 1 2\nset=sw | 开关 | switch 0\nmenu={@text}";
+        for id in ["a", "b"] {
+            h.list.push(Plugin { on: true, ..Plugin::parse(id, PathBuf::new(), src.into(), &[]) });
+        }
+        let write = |id: &str, k: &str, v: &str| (id.into(), k.into(), v.into());
+        h.sets_out = vec![write("a", "text", "late"), write("a", "n", "3"), write("a", "sw", "1"), write("b", "text", "new")];
+        assert!(h.writeback(&mut c, |id, k| id == "a" && matches!(k, "text" | "n")));
+        assert_eq!(c.sets, [write("a", "sw", "1"), write("b", "text", "new")]);
+        h.set(&c.sets);
+        assert_eq!(h.list[1].menu()[0].text, "new");
+        h.sets_out = vec![write("a", "n", "2"), write("b", "text", "new")];
+        assert!(!h.writeback(&mut c, |_, _| false));
+        assert_eq!(c.val("a", "n"), None);
+        h.sets_out = vec![write("a", "sw", "0"), write("b", "text", "abc")];
+        h.reset_sets("a");
+        assert!(h.writeback(&mut c, |_, _| false));
+        assert_eq!((c.val("a", "sw"), c.val("b", "text")), (Some("1"), Some("abc")));
+        h.sets_out.push(write("b", "text", "old"));
+        h.sync(&["a".into()], false);
+        assert!(!h.writeback(&mut c, |_, _| false));
+    }
+
+    #[test]
+    fn defaults_templates_and_write_permissions() {
+        let src = "def= clock : {time:HH:mm} \ndef=missing:{down}\nset.en=clock | Time | choice Seconds:{time:ss}; Minutes:{time:HH:mm}\nset=clock | 时间 | choice 秒:{time:ss}; 分:{time:HH:mm}\ntext={@clock}\nmenu={@clock}\nset=key | 入口 | text main\njs={@key}.js\nset=perm | 权限 | text net\npermissions.en={@perm}\nset=other | 说明 | text hello\nset=other | 重复 | switch 1";
+        for code in ["zh", "en"] {
+            let parse = |sets: &[_]| Plugin::parse_in(code, "a", PathBuf::new(), src.into(), sets);
+            let p = parse(&[]);
+            assert_eq!(p.fields.len(), 4);
+            assert_eq!(p.vals(&[])[0].1, "{time:HH:mm}");
+            assert_eq!((p.text.as_str(), p.menu()[0].text.as_str()), ("{time:HH:mm}", "{time:HH:mm}"));
+            assert!(p.nic.is_none());
+            assert!(p.check_set("key", "other").is_none() && p.check_set("perm", "run").is_none());
+            let sets = [("a".into(), "clock".into(), "{time:ss}".into())];
+            let q = parse(&sets);
+            assert_eq!((q.text.as_str(), q.vals(&sets)[0].1.as_str()), ("{time:ss}", "{time:ss}"));
+        }
+        let p = Plugin::parse("a", PathBuf::new(), "set=a | a | text {@b}{@b}\nset=b | b | text x\ntext={@a} {@b} {@missing}".into(), &[]);
+        assert_eq!(p.text, "{@b}{@b} x {@missing}");
+    }
+
+    #[test]
+    fn writeback_actions_and_bar_icon() {
+        let src = "menu={@label}\nmenu={@label} | open=original.exe\nui=row Open | open={@target}\njs=main.js\nicon={@ic}\nset=label | Label | text A\nset=target | Target | text :settings\nset=ic | Icon | text E916";
+        let sets = [("a".into(), "label".into(), "B | open=other.exe".into()), ("a".into(), "target".into(), "other.exe".into()), ("a".into(), "ic".into(), "E917".into())];
+        let mut p = Plugin::parse("a", PathBuf::new(), src.into(), &[]);
+        let mut q = Plugin::parse("a", PathBuf::new(), src.into(), &sets);
+        assert!(q.base[0].open.is_empty() && q.ui_t[0].open.is_empty());
+        assert_eq!(q.base[1].open, "original.exe");
+        let allowed = Plugin::parse("a", PathBuf::new(), format!("{src}\npermissions=run"), &sets);
+        assert_eq!(allowed.ui_t[0].open, "other.exe");
+        p.put_bar(line("script"), 0);
+        q.keep(&mut p);
+        assert_eq!((q.bar.text.as_str(), q.bar.icon), ("script", 0xE917));
+        q.put_bar(line("override | icon=E917"), 0);
+        p.keep(&mut q);
+        assert_eq!(p.bar.icon, 0xE917);
+    }
+
+    #[test]
+    fn slider_precision_and_bounds() {
+        assert_eq!(snap(0.0, 1.0, 0.1, 0.25), 0.3);
+        assert_eq!(snap(0.001, 0.004, 0.001, 0.003), 0.003);
+        assert!(snap(-f32::MAX, f32::MAX, 1.0, f32::MAX as f64).is_finite());
+        assert_eq!(snap(0.001, 0.004, 0.001, -1.0), 0.001);
+    }
+
+    #[test]
+    fn check_set_validates_fields() {
+        let s = "name=测\nset=sw | 开关 | switch 1\nset=num | 数 | slider 1 5 0.5 2\nset=ch | 选 | choice 自由:free; 顶栏:bar\nset=col | 色 | color #0A84FF\nset=txt | 文 | text\n";
+        let p = Plugin::parse_in("zh", "a", PathBuf::new(), s.into(), &[]);
+        assert_eq!(p.check_set("sw", "1").as_deref(), Some("1"));
+        assert_eq!(p.check_set("sw", "false").as_deref(), Some("0"));
+        assert_eq!(p.check_set("sw", "yes"), None);
+        assert_eq!(p.check_set("num", "3.4").as_deref(), Some("3.5"));
+        assert_eq!(p.check_set("num", "99").as_deref(), Some("5"));
+        assert_eq!(p.check_set("num", "NaN"), None);
+        assert_eq!(p.check_set("ch", "bar").as_deref(), Some("bar"));
+        assert_eq!(p.check_set("ch", "other"), None);
+        assert_eq!(p.check_set("col", "#0a84ff").as_deref(), Some("#0A84FF"));
+        assert_eq!(p.check_set("col", "").as_deref(), Some(""));
+        assert_eq!(p.check_set("col", "red"), None);
+        assert_eq!(p.check_set("txt", "a\nb\tc").as_deref(), Some("abc"));
+        assert_eq!(p.check_set(":isle", "0"), None);
+        assert_eq!(p.check_set("unknown", "1"), None);
+        // def= 可在自然排序下指定非首项默认，且非法值会被忽略
+        let s2 = "name=测\nset=p | 手感 | choice Q弹:bouncy; 标准:normal; 柔和:soft; 基础:off\nset.en=p | Feel | choice Bouncy:bouncy; Std:normal; Soft:soft; Basic:off\ndef=p:soft\ndef=p:invalid\n";
+        let zh = Plugin::parse_in("zh", "a", PathBuf::new(), s2.into(), &[]);
+        let en = Plugin::parse_in("en", "a", PathBuf::new(), s2.into(), &[]);
+        assert_eq!((zh.fields[0].def.as_str(), en.fields[0].def.as_str()), ("soft", "soft"));
     }
 }

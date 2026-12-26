@@ -19,7 +19,7 @@ windows-future = "0.3"
 [dependencies.windows]
 version = "0.62"
 features = [
-  "Data_Json", "Foundation", "Foundation_Collections", "Media_Control", "Devices_Radios", "Storage_Streams",
+  "Data_Json", "Foundation", "Foundation_Collections", "Media", "Media_Control", "Devices_Radios", "Storage_Streams",
   "ApplicationModel", "UI_Notifications", "UI_Notifications_Management", "Networking_Connectivity", "Graphics", "Graphics_Capture", "Graphics_DirectX", "Graphics_DirectX_Direct3D11", "Graphics_Effects", "Win32_System_WinRT_Graphics_Direct2D",
   "System", "UI", "UI_Composition", "UI_Composition_Desktop",
   "Win32_Foundation", "Win32_Globalization", "Win32_Graphics_Direct2D", "Win32_Graphics_Direct2D_Common",

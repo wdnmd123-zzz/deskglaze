@@ -47,6 +47,7 @@ impl Layout {
         let d = Opts::default();
         (c.bar, c.bar_pos, c.bar_h, c.bar_w, c.bar_gap, c.bar_radius, c.bar_font, c.bar_icon, c.logo) = (true, 0, d.bar_h, 100.0, 0.0, 0.0, d.bar_font, d.bar_icon, 0);
         (c.dock, c.dock_pos, c.dock_w, c.dock_h, c.align, c.icon, c.gap, c.magnify, c.autohide, c.hide_when) = (true, 0, 0.0, 0.0, 1, d.icon, d.gap, true, false, 0);
+        c.dock_float = false;
         (c.margin, c.radius, c.apps_button, c.show_running, c.task_names, c.apps_view, c.apps_icon) = (d.margin, d.radius, true, true, false, 0, d.apps_icon);
         zones(c, "logo,app,menu", "", RIGHT);
         (self.put)(c);

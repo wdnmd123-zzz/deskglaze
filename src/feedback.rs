@@ -55,7 +55,7 @@ fn cards() -> &'static str {
 }
 /// 软件和系统信息，一行一项。配置只挑和显示有关的几项
 pub fn about(c: &Config) -> Vec<String> {
-    let screens = crate::view::displays().iter().map(|i| format!("{}×{} {:.0}%", i.rect.right - i.rect.left, i.rect.bottom - i.rect.top, i.scale * 100.0)).collect::<Vec<_>>().join(", ");
+    let screens = crate::view::displays().iter().map(|i| format!("{}×{} {:.0}%", i.rect.right - i.rect.left, i.rect.bottom - i.rect.top, i.dpi * 100.0)).collect::<Vec<_>>().join(", ");
     let b = |v: bool| v as u8;
     vec![
         versions(),

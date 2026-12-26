@@ -10,8 +10,14 @@ use std::collections::VecDeque;
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
+use std::sync::Arc;
+use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::time::{Duration, Instant};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_FAILED};
+use windows::Win32::System::Threading::{
+    CreateEventW, CreateWaitableTimerExW, SetEvent, SetWaitableTimer, WaitForMultipleObjects,
+    CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS,
+};
 
 const MEMORY: usize = 32 << 20;
 const STACK: usize = 256 << 10;
@@ -29,6 +35,7 @@ const JOBS: usize = 4;
 const WAIT: usize = 64;
 const TIMERS: usize = 200;
 const SAYS: usize = 100;
+const SETS: usize = 64;
 const KEYS: [&str; 6] = ["bar", "sub", "menu", "ui", "island", "control"];
 
 fn tr(zh: &str, en: &str) -> String { if crate::lang::zh() { zh } else { en }.into() }
@@ -152,10 +159,10 @@ struct Timer { id: u32, at: Instant, every: Option<Duration> }
 /// 脚本和宿主共用的部分；只在各接口里短暂借用
 #[derive(Default)]
 struct Shared {
-    id: String, dir: PathBuf, data: PathBuf, perms: Vec<String>,
+    id: String, dir: PathBuf, data: PathBuf, perms: Vec<String>, rev: u32,
     /// 这一轮写的、上次发出去的
     now: Vec<(usize, String)>, last: [Option<String>; KEYS.len()],
-    says: Vec<String>, store: Option<String>, timers: Vec<Timer>, jobs: VecDeque<Job>, busy: usize,
+    says: Vec<String>, sets: Vec<String>, store: Option<String>, timers: Vec<Timer>, jobs: VecDeque<Job>, busy: usize,
     /// 没人处理的 Promise 错误
     lost: Vec<String>,
 }
@@ -271,7 +278,7 @@ impl Plug {
         for id in ids { if self.strikes >= STRIKES { break; } self.turn(|c, p| p.fire.clone().restore(c)?.call((id,))); }
     }
     /// 开始排队的联网和命令
-    fn pump(&self, tx: &Sender<Msg>) {
+    fn pump(&self, tx: &Door) {
         let mut s = self.s.borrow_mut();
         while s.busy < JOBS {
             let Some(j) = s.jobs.pop_front() else { break };
@@ -303,6 +310,7 @@ impl Plug {
             s.last[k] = Some(v);
         }
         if !o.is_empty() { out.push(format!("{{\"t\":\"out\",\"id\":{}{o}}}", quote(&s.id))); }
+        out.append(&mut s.sets);
         out.append(&mut s.says);
     }
 }
@@ -324,6 +332,16 @@ fn native<'js>(c: &Ctx<'js>, s: &Share) -> rquickjs::Result<Object<'js>> {
     o.set("notify", Function::new(c.clone(), move |t: String, sub: String, icon: String| q.borrow_mut().say("notify", &format!(",\"title\":{},\"sub\":{},\"icon\":{}", quote(&cut(&t, 80)), quote(&cut(&sub, 200)), quote(&cut(&icon, 16)))))?)?;
     let q = s.clone();
     o.set("open", Function::new(c.clone(), move |t: String, a: String| q.borrow_mut().say("open", &format!(",\"target\":{},\"args\":{}", quote(&cut(&t, 2000)), quote(&cut(&a, 2000)))))?)?;
+    let q = s.clone();
+    o.set("set", Function::new(c.clone(), move |k: String, v: String| {
+        if !crate::plugin::write_key(&k) { return; }
+        let mut s = q.borrow_mut();
+        // 使用独立队列避免被大量日志挤丢；保留最多 2048 字符，供主进程先剥离控制字符再按字段限长。
+        if s.sets.len() >= SETS { return; }
+        let rev = s.rev;
+        let line = format!("{{\"t\":\"set\",\"id\":{},\"rev\":{rev},\"k\":{},\"v\":{}}}", quote(&s.id), quote(&k), quote(&cut(&v, 2048)));
+        s.sets.push(line);
+    })?)?;
     let q = s.clone();
     o.set("log", Function::new(c.clone(), move |l: String, t: String| q.borrow_mut().say("log", &format!(",\"level\":{},\"text\":{}", quote(&l), quote(&cut(&t, 500)))))?)?;
     let q = s.clone();
@@ -347,7 +365,7 @@ fn native<'js>(c: &Ctx<'js>, s: &Share) -> rquickjs::Result<Object<'js>> {
     o.set("timer", Function::new(c.clone(), move |c: Ctx<'js>, id: u32, ms: f64, again: bool| -> rquickjs::Result<()> {
         let mut q = q.borrow_mut();
         if q.timers.len() >= TIMERS { return Err(oops(&c, &tr("定时器太多", "Too many timers"))); }
-        let d = Duration::from_millis(ms.max(if again { 100.0 } else { 16.0 }).min(86_400_000.0 * 24.0) as u64);
+        let d = Duration::from_millis(ms.max(if again { 100.0 } else { 4.0 }).min(86_400_000.0 * 24.0) as u64);
         q.timers.push(Timer { id, at: Instant::now() + d, every: again.then_some(d) });
         Ok(())
     })?)?;
@@ -396,11 +414,12 @@ const text = v => v == null ? '' : S(v);
 const save = () => n.store(stringify(data));
 const call = f => new Promise((ok, no) => { const id = ++seq; f(id); calls.set(id, { ok, no }); });
 const desk = {
-  lang: i.lang, dark: !!i.dark, api: i.api, settings: Object.assign({}, i.sets),
+  lang: i.lang, dark: !!i.dark, api: i.api, settings: i.sets ?? {},
   bar: v => put(0, v), sub: v => put(1, text(v)), menu: v => list(2, v), panel: v => list(3, v), island: v => put(4, v), control: v => put(5, v),
   layer: (name, v) => n.layer(S(name), stringify(v ?? null)),
   notify: v => { if (typeof v !== 'object' || !v) v = { title: v }; n.notify(text(v.title), text(v.sub), text(v.icon)); },
   open: (t, a) => n.open(text(t), text(a)),
+  set: (k, v) => n.set(S(k), v == null ? '' : typeof v === 'boolean' ? (v ? '1' : '0') : S(v)),
   on(name, fn) {
     if (typeof fn !== 'function') throw new TypeError('function expected');
     if (!on.has(name)) on.set(name, []);
@@ -454,12 +473,38 @@ return {
 // ---------- 循环 ----------
 
 enum Msg { Line(String), Done(String, u32, u32, Answer), End }
-struct Host { list: Vec<Plug>, /** 只用来拆主程序发来的 JSON */ sort: Context, tx: Sender<Msg>, out: Vec<String>, gen: u32 }
+// 输入和后台任务可能比 Host 活得久，最后一个发送端退出后才能关掉唤醒事件。
+struct Wake(isize);
+impl Drop for Wake {
+    fn drop(&mut self) { if self.0 != 0 { unsafe { let _ = CloseHandle(HANDLE(self.0 as _)); } } }
+}
+/// 带唤醒事件的发送端：短定时等待高精度定时器时，新消息仍能立刻叫醒
+#[derive(Clone)]
+struct Door { tx: Sender<Msg>, ev: Arc<Wake> }
+impl Door {
+    fn send(&self, m: Msg) -> Result<(), std::sync::mpsc::SendError<Msg>> {
+        self.tx.send(m)?;
+        if self.ev.0 != 0 { unsafe { let _ = SetEvent(HANDLE(self.ev.0 as _)); } }
+        Ok(())
+    }
+}
+struct Host { list: Vec<Plug>, /** 只用来拆主程序发来的 JSON */ sort: Context, tx: Door, hr: isize, out: Vec<String>, gen: u32 }
+impl Drop for Host {
+    fn drop(&mut self) {
+        unsafe {
+            if self.hr != 0 { let _ = CloseHandle(HANDLE(self.hr as _)); }
+        }
+    }
+}
 
 impl Host {
     fn new() -> Option<(Host, Receiver<Msg>)> {
         let (tx, rx) = channel();
-        Some((Host { list: vec![], sort: Context::full(&Runtime::new().ok()?).ok()?, tx, out: vec![], gen: 0 }, rx))
+        let sort = Context::full(&Runtime::new().ok()?).ok()?;
+        let ev = unsafe { CreateEventW(None, false, false, None) }.map(|h| h.0 as isize).unwrap_or(0);
+        // 仅在短定时 (< 40ms) 时启用高精度等待，平时不改系统全局时钟精度
+        let hr = unsafe { CreateWaitableTimerExW(None, None, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS.0) }.map(|h| h.0 as isize).unwrap_or(0);
+        Some((Host { list: vec![], sort, tx: Door { tx, ev: Arc::new(Wake(ev)) }, hr, out: vec![], gen: 0 }, rx))
     }
     fn at(&mut self, id: &str) -> Option<&mut Plug> { self.list.iter_mut().find(|p| p.s.borrow().id == id) }
     fn unload(&mut self, id: &str) { self.list.retain(|p| p.s.borrow().id != id); }
@@ -471,23 +516,24 @@ impl Host {
                 let s = |k: &str| o.get::<_, Option<String>>(k).map(Option::unwrap_or_default);
                 let v: Value = o.get("data")?;
                 let data = if v.is_object() { c.json_stringify(v)?.map(|t| t.to_string()).transpose()?.unwrap_or_default() } else { v.get::<Option<String>>()?.unwrap_or_else(|| "{}".into()) };
-                Ok((s("t")?, s("id")?, s("name")?, data, s("dir")?, s("file")?, o.get::<_, Option<Vec<String>>>("perms")?.unwrap_or_default()))
+                Ok((s("t")?, s("id")?, s("name")?, data, s("dir")?, s("file")?, o.get::<_, Option<Vec<String>>>("perms")?.unwrap_or_default(), o.get::<_, Option<u32>>("rev")?.unwrap_or_default()))
             })();
             if r.is_err() { c.catch(); }
             r
         });
-        let Ok((t, id, name, data, dir, file, perms)) = got else { return };
+        let Ok((t, id, name, data, dir, file, perms, rev)) = got else { return };
         match t.as_str() {
             "load" => {
                 self.unload(&id);
                 self.gen += 1;
-                let s = Shared { id: id.clone(), dir: dir.into(), data: data.into(), perms, ..Default::default() };
+                let s = Shared { id: id.clone(), dir: dir.into(), data: data.into(), perms, rev, ..Default::default() };
                 match Plug::new(l, &file, s, self.gen) {
                     Ok(p) => self.list.push(p),
                     Err(e) => { let mut s = Shared { id, ..Default::default() }; s.fail(&e); self.out.append(&mut s.says); }
                 }
             }
             "unload" => self.unload(&id),
+            "reset" => if let Some(p) = self.at(&id) { p.s.borrow_mut().rev = rev; },
             "event" => if let Some(p) = self.at(&id) { p.event(&name, &data) },
             _ => {}
         }
@@ -512,13 +558,42 @@ impl Host {
         self.list.retain(|p| p.strikes < STRIKES);
     }
     fn due(&self) -> Option<Instant> { self.list.iter().filter_map(Plug::due).min() }
+    fn drain(&mut self, rx: &Receiver<Msg>, first: Msg) -> bool {
+        if !self.take(first) { return false; }
+        for _ in 0..64 { let Ok(m) = rx.try_recv() else { break }; if !self.take(m) { return false; } }
+        true
+    }
     /// 等一件事并处理，连着来的一起处理；false 是该退出了
     fn step(&mut self, rx: &Receiver<Msg>, most: Duration) -> bool {
+        match rx.try_recv() {
+            Ok(m) => { if !self.drain(rx, m) { return false; } self.settle(); return true; }
+            Err(TryRecvError::Disconnected) => return false,
+            Err(TryRecvError::Empty) => {}
+        }
         let wait = self.due().map_or(most, |t| t.saturating_duration_since(Instant::now()).min(most));
-        match rx.recv_timeout(wait) {
-            Ok(m) => { if !self.take(m) { return false; } for _ in 0..64 { let Ok(m) = rx.try_recv() else { break }; if !self.take(m) { return false; } } }
-            Err(RecvTimeoutError::Timeout) => {}
-            Err(_) => return false,
+        if !wait.is_zero() {
+            let mut waited = false;
+            if self.tx.ev.0 != 0 && self.hr != 0 && wait < Duration::from_millis(40) {
+                let due = -((wait.as_nanos() / 100).max(1) as i64);
+                unsafe {
+                    if SetWaitableTimer(HANDLE(self.hr as _), &due, 0, None, None, false).is_ok() {
+                        let hs = [HANDLE(self.tx.ev.0 as _), HANDLE(self.hr as _)];
+                        waited = WaitForMultipleObjects(&hs, false, 60) != WAIT_FAILED;
+                    }
+                }
+            }
+            if !waited {
+                match rx.recv_timeout(wait) {
+                    Ok(m) => { if !self.drain(rx, m) { return false; } self.settle(); return true; }
+                    Err(RecvTimeoutError::Timeout) => {}
+                    Err(_) => return false,
+                }
+            }
+        }
+        match rx.try_recv() {
+            Ok(m) => if !self.drain(rx, m) { return false; },
+            Err(TryRecvError::Disconnected) => return false,
+            Err(TryRecvError::Empty) => {}
         }
         self.settle();
         true
@@ -579,12 +654,12 @@ mod tests {
     #[test]
     fn output() {
         let mut t = T::new("output");
-        let o = t.load("a", "let n = 0; const draw = () => { desk.bar({ text: 'x' }); desk.bar({ text: `${n} \"项\"` }); desk.panel([{ tag: 'row', text: desk.settings.a + desk.dark }]); };\ndraw(); desk.on('act', e => { n++; draw(); if (e.act === 'n') { desk.notify({ title: e.text, icon: 'E916' }); desk.open(':settings'); } });\ndesk.on('set', () => desk.sub(desk.settings.a));", "");
+        let o = t.load("a", "let n = 0; const draw = () => { desk.bar({ text: 'x' }); desk.bar({ text: `${n} \"项\"` }); desk.panel([{ tag: 'row', text: desk.settings.a + desk.dark }]); };\ndraw(); desk.on('act', e => { n++; draw(); if (e.act === 'n') { desk.notify({ title: e.text, icon: 'E916' }); desk.open(':settings'); desk.set('a', '2'); desk.set('b', true); } });\ndesk.on('set', () => desk.sub(desk.settings.a));", "");
         assert_eq!(o, r#"{"t":"out","id":"a","bar":{"text":"0 \"项\""},"ui":[{"tag":"row","text":"1true"}]}"#);
         // 没变的不再发；一轮只有一条
         assert_eq!(t.act("a", "x"), r#"{"t":"out","id":"a","bar":{"text":"1 \"项\""}}"#);
         let o = t.act("a", "n");
-        assert!(o.contains(r#"{"t":"notify","id":"a","title":"字","sub":"","icon":"E916"}"#) && o.contains(r#"{"t":"open","id":"a","target":":settings","args":""}"#), "{o}");
+        assert!(o.contains(r#"{"t":"notify","id":"a","title":"字","sub":"","icon":"E916"}"#) && o.contains(r#"{"t":"open","id":"a","target":":settings","args":""}"#) && o.contains(r#"{"t":"set","id":"a","rev":0,"k":"a","v":"2"}"#) && o.contains(r#"{"t":"set","id":"a","rev":0,"k":"b","v":"1"}"#), "{o}");
         // 设置在事件之前就是新的
         assert_eq!(t.send(r#"{"t":"event","id":"a","name":"set","data":{"a":"9"}}"#), r#"{"t":"out","id":"a","sub":"9"}"#);
         // 坏的消息、不存在的插件不影响什么；卸载后没有反应
@@ -733,6 +808,44 @@ mod tests {
         for n in 1..=3 { let o = t.wait(); assert!(o.contains(&format!("\"sub\":\"{n}\"")), "{o}"); }
         assert!(s.elapsed() >= Duration::from_millis(290) && t.h.due().is_none());
         assert!(t.load("b", "for (let i = 0; i < 999; i++) setTimeout(() => {}, 1e6)", "").contains("\"error\""));
+    }
+    #[test]
+    fn writeback_revision_and_settings_event() {
+        let mut t = T::new("writeback");
+        let src = "desk.on('act', () => { desk.set('x'.repeat(65), 1); desk.set('a', '2'); }); desk.on('set', () => desk.bar({ text: desk.settings.a }));";
+        t.load("a", src, "");
+        t.send(r#"{"t":"reset","id":"a","rev":7}"#);
+        assert_eq!(t.act("a", ""), r#"{"t":"set","id":"a","rev":7,"k":"a","v":"2"}"#);
+        assert_eq!(t.send(r#"{"t":"event","id":"a","name":"set","data":{"a":"2"}}"#), r#"{"t":"out","id":"a","bar":{"text":"2"}}"#);
+        // 大量日志不能挤掉同轮里的 desk.set，带换行文本也不能在剥离控制字符前被截短。
+        t.load("c", "desk.on('act', () => { for (let i = 0; i < 120; i++) console.log(i); desk.set('txt', 'a\\n'.repeat(200)); });", "");
+        let flood = t.act("c", "");
+        assert!(flood.contains(&format!(r#""t":"set","id":"c","rev":0,"k":"txt","v":"{}""#, "a\\n".repeat(200))), "{flood}");
+        // __proto__ 是合法的声明键，复制设置时不能把它当成原型访问器。
+        std::fs::write(t.dir.join("b.js"), "desk.sub(desk.settings.__proto__); desk.on('set', () => desk.sub(desk.settings.__proto__));").unwrap();
+        let dir = quote(&t.dir.to_string_lossy());
+        assert_eq!(t.send(&format!(r#"{{"t":"load","id":"b","dir":{dir},"file":"b.js","data":{dir},"sets":{{"__proto__":"A"}}}}"#)), r#"{"t":"out","id":"b","sub":"A"}"#);
+        assert_eq!(t.send(r#"{"t":"event","id":"b","name":"set","data":{"__proto__":"B"}}"#), r#"{"t":"out","id":"b","sub":"B"}"#);
+    }
+    #[test]
+    fn wake_lives_until_last_sender() {
+        let (h, rx) = Host::new().unwrap();
+        let tx = h.tx.clone();
+        let weak = Arc::downgrade(&tx.ev);
+        drop(h);
+        assert!(weak.upgrade().is_some());
+        assert!(tx.send(Msg::End).is_ok() && matches!(rx.try_recv(), Ok(Msg::End)));
+        drop(tx);
+        assert!(weak.upgrade().is_none());
+    }
+    #[test]
+    fn high_refresh_timer() {
+        let mut t = T::new("hr_timer");
+        t.load("a", "let n = 0; function go() { if (++n >= 12) return desk.sub('ok'); setTimeout(go, 5); } setTimeout(go, 5);", "");
+        let s = Instant::now();
+        assert!(t.wait().contains("\"sub\":\"ok\""));
+        // 12 次 5ms 一次性定时（理论约 60ms）在高精度定时器下应明显快于旧的 16ms 下限（>= 192ms）
+        if t.h.hr != 0 { assert!(s.elapsed() < Duration::from_millis(180), "elapsed={:?}", s.elapsed()); }
     }
     #[test]
     fn search() {

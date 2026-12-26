@@ -233,8 +233,8 @@ impl Gfx {
         if self.dry.get() { return; }
         unsafe { self.rt.DrawBitmap(b, Some(&r.d2()), op, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None) }
     }
-    /// 动作图里的一格画进 r。b 是补成正方形的整张图，按格子的长宽比算出图真正占的那一块
-    pub fn sprite(&self, b: &ID2D1Bitmap, r: R, (cols, rows, n): (u32, u32, u32), flip: bool) {
+    /// 动作图里的一格画进 r。b 是补成正方形的整张图，按格子的长宽比算出图真正占的那一块；deg 为绕中心顺时针角度
+    pub fn sprite(&self, b: &ID2D1Bitmap, r: R, (cols, rows, n): (u32, u32, u32), flip: bool, deg: f32) {
         if self.dry.get() || r.w <= 0.0 || r.h <= 0.0 { return; }
         unsafe {
             let z = b.GetSize().width;
@@ -243,11 +243,27 @@ impl Gfx {
             let (cw, ch) = (r.w * k, r.h * k);
             let (sx, sy) = ((z - w * k) / 2.0 + (n % cols) as f32 * cw, (z - h * k) / 2.0 + (n / cols) as f32 * ch);
             let src = D2D_RECT_F { left: sx, top: sy, right: sx + cw, bottom: sy + ch };
+            let rot = deg.rem_euclid(360.0);
+            let xform = flip || rot > 0.01 && rot < 359.99;
             let mut old = Matrix3x2::default();
-            self.rt.GetTransform(&mut old);
-            if flip { self.rt.SetTransform(&Matrix3x2 { M11: -old.M11, M31: old.M31 + (2.0 * r.x + r.w) * old.M11, ..old }); }
+            if xform {
+                self.rt.GetTransform(&mut old);
+                let (cx, cy) = (r.x + r.w / 2.0, r.y + r.h / 2.0);
+                let (rad, s) = (rot.to_radians(), if flip { -1.0 } else { 1.0 });
+                let (c, sn) = (rad.cos(), rad.sin());
+                let (m11, m12, m21, m22) = (s * c, s * sn, -sn, c);
+                let (m31, m32) = (cx - cx * m11 - cy * m21, cy - cx * m12 - cy * m22);
+                self.rt.SetTransform(&Matrix3x2 {
+                    M11: m11 * old.M11 + m12 * old.M21,
+                    M12: m11 * old.M12 + m12 * old.M22,
+                    M21: m21 * old.M11 + m22 * old.M21,
+                    M22: m21 * old.M12 + m22 * old.M22,
+                    M31: m31 * old.M11 + m32 * old.M21 + old.M31,
+                    M32: m31 * old.M12 + m32 * old.M22 + old.M32,
+                });
+            }
             self.rt.DrawBitmap(b, Some(&r.d2()), 1.0, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, Some(&src));
-            if flip { self.rt.SetTransform(&old); }
+            if xform { self.rt.SetTransform(&old); }
         }
     }
     /// 正方形画布里居中放着的宽图：按宽度铺进 r，上下空白不画
@@ -1127,9 +1143,23 @@ pub unsafe fn dib_any(hb: HBITMAP, max: i32) -> Option<(i32, i32, Vec<u8>)> {
     (n > 0).then_some((w, h, v))
 }
 
-/// Shell 图标位图（已预乘）转为正方形像素
+/// 预乘 alpha（BGRA）
+fn premultiply(v: &mut [u8]) {
+    for p in v.chunks_exact_mut(4) {
+        let a = p[3] as u32;
+        for c in &mut p[..3] { *c = (*c as u32 * a / 255) as u8; }
+    }
+}
+fn premultiply_if_straight(v: &mut [u8]) {
+    if v.chunks_exact(4).any(|p| p[0] > p[3] || p[1] > p[3] || p[2] > p[3]) {
+        premultiply(v);
+    }
+}
+
+/// Shell 图标位图（部分来源为非预乘 BGRA，按需预乘）转为正方形像素
 pub fn hbitmap_pixels(hb: HBITMAP) -> Option<(u32, Vec<u8>)> {
-    let (w, h, v) = unsafe { dib_bits(hb) }?;
+    let (w, h, mut v) = unsafe { dib_bits(hb) }?;
+    premultiply_if_straight(&mut v);
     Some(square(w, h, v))
 }
 
@@ -1161,10 +1191,7 @@ pub fn hicon_pixels(hi: HICON) -> Option<(u32, Vec<u8>)> {
                     if on { p[3] = 255 } else { p.fill(0) }
                 }
             } else {
-                for p in v.chunks_exact_mut(4) {
-                    let a = p[3] as u32;
-                    for c in &mut p[..3] { *c = (*c as u32 * a / 255) as u8; }
-                }
+                premultiply(&mut v);
             }
             Some(square(w, h, v))
         })();
@@ -1289,5 +1316,20 @@ mod tests {
         assert!(g.fg2().a >= 0.64 - 1e-6);
         g.dark = true;
         assert!(g.panel().1 >= 0.26 - 1e-6);
+    }
+
+    #[test]
+    fn premultiply_alpha() {
+        // 非预乘像素（B=255 > A=64）：应被预乘
+        let mut straight = [255, 128, 64, 64, 10, 20, 30, 255, 0, 0, 0, 0];
+        premultiply_if_straight(&mut straight);
+        assert!(straight.chunks_exact(4).all(|p| p[..3].iter().all(|c| *c <= p[3])));
+        assert_eq!(&straight[..4], &[64, 32, 16, 64]);
+        assert_eq!(&straight[4..], &[10, 20, 30, 255, 0, 0, 0, 0]);
+        // 已预乘像素：不应二次预乘
+        let mut pm = [64, 32, 16, 128, 255, 255, 255, 255];
+        let orig = pm;
+        premultiply_if_straight(&mut pm);
+        assert_eq!(pm, orig);
     }
 }

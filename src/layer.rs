@@ -85,7 +85,7 @@ impl App {
     fn space(&self) -> String {
         let (s, q, c) = (self.scale, self.screen, &self.cfg);
         let (sw, sh) = ((q.right - q.left) as f32 / s, (q.bottom - q.top) as f32 / s);
-        let mut o = format!("\"w\":{sw:.0},\"h\":{sh:.0},\"scale\":{s},\"full\":{},\"saver\":{},\"idle\":{}", self.full, crate::sys::saver(), crate::sys::last_input().1 > 300_000);
+        let mut o = format!("\"w\":{sw:.0},\"h\":{sh:.0},\"scale\":{s},\"hz\":{},\"full\":{},\"saver\":{},\"idle\":{}", self.hz, self.full, crate::sys::saver(), crate::sys::last_input().1 > 300_000);
         if self.full { return o; }
         if c.bar_on() && self.bar.hide < 0.02 {
             let a = self.bar_area();
@@ -148,7 +148,7 @@ impl App {
             if let Some(r) = p.glass { l.glass = Some(r).filter(|r| *r >= 0.0).map(|r| r.min(100.0)); }
             if (was.0, was.1, was.2.is_some()) != (l.hit, l.deep, l.glass.is_some()) { l.renew(&self.g, self.scale); }
             l.dirty |= was.2 != l.glass;
-            l.near = p.near.unwrap_or(l.near).clamp(0.0, 600.0);
+            l.near = p.near.unwrap_or(l.near).clamp(0.0, 4000.0);
             if let Some(d) = p.draw.filter(|d| *d != l.draw) { (l.draw, l.dirty) = (d, true); }
             l.dirty |= l.size != size;
             // 只是挪动就不重画
@@ -214,6 +214,7 @@ impl App {
         let mut c = POINT::default();
         unsafe { let _ = GetCursorPos(&mut c); }
         let (x, y) = ((c.x - self.screen.left) as f32 / self.scale, (c.y - self.screen.top) as f32 / self.scale);
+        let pace = (1000 / self.hz.max(60)).saturating_sub(1).clamp(3, 15) as u128;
         let l = &mut self.layers[k];
         let mut say = what;
         match what {
@@ -224,8 +225,8 @@ impl App {
             "leave" => if l.down || !std::mem::take(&mut l.over) { return true; },
             "move" => {
                 if !std::mem::replace(&mut l.over, true) && !l.down { say = "enter"; }
-                // 没按着时不必事事告诉插件；按着时一秒最多约 60 次
-                else if !l.down || l.moved.elapsed().as_millis() < 15 { return true; }
+                // 没按着时不必事事告诉插件；按着时跟随屏幕刷新率节流
+                else if !l.down || l.moved.elapsed().as_millis() < pace { return true; }
                 l.moved = Instant::now();
             }
             _ => {}

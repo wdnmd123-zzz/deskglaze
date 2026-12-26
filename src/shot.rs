@@ -485,6 +485,58 @@ pub fn run() {
                 let (w, h) = unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) };
                 if let Some(px) = wall::picture(w, h) { let _ = std::fs::write(out.join("wall.raw"), [&w.to_le_bytes()[..], &h.to_le_bytes()[..], &px].concat()); }
             }
+            // 分组的文件夹视图：卡片、正给一个改名时打开另一个
+            "folder" => {
+                use launcher::Do;
+                with(|a| {
+                    (a.cfg.apps_view, a.cfg.apps_tab, a.cfg.apps_group_view) = (0, 4, 0);
+                    a.apply(&a.cfg.clone());
+                    a.open_by_code(3);
+                });
+                pump(2500);
+                let v: Vec<String> = app::APPS.lock().unwrap().iter().filter(|i| i.tier == 0).take(12).map(|i| i.target.clone()).collect();
+                let (x, y) = v.split_at(v.len() * 2 / 3);
+                with(|a| {
+                    a.cfg.groups = [("甲", x), ("乙", y)].map(|(n, t)| config::Group { name: n.into(), items: t.to_vec(), fold: false }).to_vec();
+                    a.draw_pop();
+                });
+                pump(500);
+                save("folder-grid");
+                with(|a| { a.run(popup::Act::Group(Do::Rename("甲".into()))); a.run(popup::Act::Group(Do::OpenFolder("乙".into()))); });
+                pump(400);
+                save("folder-open");
+                with(|a| {
+                    let p = a.pop.as_ref().unwrap();
+                    assert!(p.page.is_none() && p.query.is_empty() && p.folder.as_deref() == Some("乙"));
+                    say(format!("文件夹视图通过，共 {} 个应用", v.len()));
+                });
+            }
+            // 在按钮最后一行点击，模拟弹层出现后顶栏收到离开和重新移入。
+            "menu-edge" => {
+                with(|a| {
+                    let h = a.bar.surf.hwnd.0 as isize;
+                    let logo = a.bar.rect(&bar::Hit::Logo);
+                    let x = ((logo.x + logo.w / 2.0) * a.scale) as i32;
+                    let y = ((logo.y + logo.h) * a.scale) as i32 - 1;
+                    a.on_move(h, x, y);
+                    a.bar_down(0, x, y, false);
+                    a.bar_up(0, x, y);
+                    let menu = a.pop.as_ref().unwrap().surf.hwnd;
+                    a.on_leave(h);
+                    a.on_move(h, x, y);
+                    assert_eq!(a.pop.as_ref().unwrap().surf.hwnd, menu);
+                    let app = a.bar.rect(&bar::Hit::App);
+                    let next = ((app.x + app.w / 2.0) * a.scale) as i32;
+                    a.on_move(h, next, y);
+                    assert!(a.pop.as_ref().is_some_and(|p| p.at == popup::At::Below(app.x)));
+                    a.on_move(h, x, y);
+                    assert!(a.pop.as_ref().is_some_and(|p| p.at == popup::At::Below(logo.x)));
+                    a.bar_down(0, x, y, false);
+                    a.bar_up(0, x, y);
+                    assert!(a.pop.is_none());
+                    say("菜单边缘重入、相邻切换、再次点击通过".into());
+                });
+            }
             // 多显示器（先设 DESKGLAZE_SCREENS=1）：各屏的位置和内容、面板开在哪、开关、换主位
             "screens" => {
                 let inside = |s: RECT, f: &gfx::Surface| f.x >= s.left - 40 && f.y >= s.top - 40 && f.x + f.w <= s.right + 40 && f.y + f.h <= s.bottom + 40;
@@ -852,6 +904,80 @@ pub fn run() {
                     with(|a| s.push((on, a.dock.hidden())));
                 }
                 say(format!("开始菜单压住 / Dock 收起: {s:?}"));
+            }
+            // 自动隐藏的 Dock、顶栏收起再唤出，数各用了几帧：hidefx:0 关掉滑动，hidefx:1 打开
+            "hidefx" => {
+                with(|a| { (a.cfg.autohide, a.cfg.hide_when, a.cfg.bar_autohide, a.cfg.bar_hide_when, a.cfg.slide_fx) = (true, 0, true, 0, v == "1"); });
+                for show in [true, false, true] {
+                    with(|a| { a.dock.mouse = show.then(|| (a.dock.center(0), a.dock.top())); a.bar.mouse = show; a.dock.dirty = true; });
+                    let to = if show { 0.0 } else { 1.0 };
+                    let (mut n, mut end) = (0, false);
+                    while n < 200 && !end { with(|a| { a.tick(); end = a.dock.hide == to && a.bar.hide == to; }); n += 1; std::thread::sleep(Duration::from_millis(8)); }
+                    say(format!("滑动={v} {}：{n} 帧", if show { "唤出" } else { "收起" }));
+                }
+            }
+            // 设置窗口、Dock 的缩放和占位
+            "geo" => with(|a| say(format!("缩放 {} 底边可见占用 {:.0} 可预留 {} 设置窗口 {:?} Dock 窗口 {:?}", a.scale, a.floor(true), a.cfg.dock_room(), a.prefs.as_ref().map(|p| (p.surf.x, p.surf.y, p.surf.w, p.surf.h)), (a.dock.surf.w, a.dock.surf.h)))),
+            // 自动隐藏：鼠标离开后先等一会儿再收，中途回来就不收
+            "stay" => {
+                let mut h = 0;
+                let enter = |a: &mut app::App| { a.dock.mouse = Some((a.dock.center(0), a.dock.top())); a.dock.dirty = true; };
+                with(|a| { a.cfg.autohide = true; a.cfg.hide_when = 0; h = a.dock.surf.hwnd.0 as isize; enter(a); });
+                pump(700);
+                let mut s = vec![];
+                let mut look = |n: &str| with(|a| s.push(format!("{n} {}", if a.dock.risen() { "露着" } else if a.dock.hidden() { "收起" } else { "半路" })));
+                look("鼠标在上面");
+                emit(Ev::Leave(h)); pump(250); look("离开 0.25 秒");
+                with(enter); pump(900); look("回来 0.9 秒");
+                emit(Ev::Leave(h)); pump(1200); look("离开 1.2 秒");
+                say(format!("Dock 等待收起: {}", s.join("；")));
+            }
+            // 自动隐藏的 Dock 收起、唤出、又收起时，边缘感应条在不在、有没有伸到底板外面
+            "edge" => {
+                with(|a| { a.cfg.autohide = true; a.cfg.hide_when = 0; a.dock.mouse = None; a.dock.dirty = true; });
+                pump(1200);
+                let look = |n: &str| with(|a| {
+                    let (q, d) = (&a.dock.sensor, a.dock_area());
+                    say(format!("{n}: Dock 收起={:.2} 感应条 显示={} {:?} 底板 {:?}", a.dock.hide, q.shown.get(), (q.x, q.y, q.w, q.h), (d.left, d.top, d.right, d.bottom)));
+                });
+                look("收起");
+                let mut h = 0;
+                with(|a| h = a.dock.sensor.hwnd.0 as isize);
+                emit(Ev::Move(h, 60, 1)); pump(300); look("碰到边缘");
+                pump(2000); look("鼠标不在 Dock 上，过了 2 秒");
+            }
+            // 顶栏在窗口最大化时加深：前台是桌面，后面没有窗口、有普通窗口、有铺满的窗口
+            "desktop" => unsafe {
+                let h = CreateWindowExW(WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW, w!("Static"), w!(""), WS_POPUP, 0, 0, 10, 10, None, None, None, None).unwrap();
+                let _ = SetLayeredWindowAttributes(h, COLORREF(0), 0, LWA_ALPHA);
+                let _ = ShowWindow(h, SW_SHOWNOACTIVATE);
+                let desk = FindWindowW(w!("Progman"), None).map_or(0, |h| h.0 as isize);
+                let mut s = vec![];
+                with(|a| {
+                    a.cfg.bar_max = 1;
+                    let q = a.screen;
+                    for (n, some, b) in [("没有窗口", false, 300), ("普通窗口", true, 300), ("铺满的窗口", true, q.bottom - q.top)] {
+                        let _ = SetWindowPos(h, None, q.left, if b == 300 { q.top + 200 } else { q.top }, q.right - q.left, b, SWP_NOACTIVATE | SWP_NOZORDER);
+                        a.wins = if some { vec![tasks::Win { hwnd: h.0 as isize, key: "t".into(), title: "t".into(), mon: a.mon, ..Default::default() }] } else { vec![] };
+                        (a.fg, a.mru) = (0, vec![]);
+                        a.fit();
+                        (a.fg, a.mru) = (desk, vec![desk, h.0 as isize]);
+                        a.fit();
+                        s.push(format!("{n} {}", if a.bar.over.is_some() { "加深" } else { "不变" }));
+                    }
+                });
+                say(format!("点了桌面（窗口 {desk:#x}）后顶栏: {}", s.join("；")));
+                let _ = DestroyWindow(h);
+            },
+            // 灵动岛上去掉、恢复正在播放的应用。先用 fake:1 假装在播放
+            "hush" => {
+                let mut s = vec![];
+                for _ in 0..3 {
+                    with(|a| s.push(a.isle_now().0));
+                    with(|a| a.run(popup::Act::IsleHush(false, "QQMusic.exe".into(), "QQ 音乐".into())));
+                    pump(300);
+                }
+                say(format!("去掉 / 恢复播放器后岛的主活动: {s:?}"));
             }
             // 完全透明、不接收鼠标的窗口放到不同位置，检查 Dock 是否判定被挡
             "cover" => unsafe {

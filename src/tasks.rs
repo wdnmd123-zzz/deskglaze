@@ -980,18 +980,18 @@ pub fn clip_all() -> String {
 }
 
 /// 展开 %APPDATA% 这类环境变量
-fn env_path(s: &str) -> String {
+pub(crate) fn env_path(s: &str) -> String {
     if !s.contains('%') || s.contains("://") { return s.into(); }
     let mut b = [0u16; 2048];
     let n = unsafe { windows::Win32::System::Environment::ExpandEnvironmentStringsW(&HSTRING::from(s), Some(&mut b)) } as usize;
     if n == 0 || n > b.len() { s.into() } else { String::from_utf16_lossy(&b[..n - 1]) }
 }
 
-/// Windows 10 不一定装了 Windows Terminal，没有就用 PowerShell
+/// 不一定装了 Windows Terminal，启动别名也可能被关掉，没有就用 PowerShell
 pub fn terminal() -> &'static str {
     // 应用别名是一种特殊链接，exists() 会说它不存在
     let has = || std::env::var_os("PATH").is_some_and(|p| std::env::split_paths(&p).any(|d| d.join("wt.exe").symlink_metadata().is_ok()));
-    if !crate::sys::win10() || has() { "wt.exe" } else { "powershell.exe" }
+    if has() { "wt.exe" } else { "powershell.exe" }
 }
 
 pub fn launch(target: &str, args: &str) {
@@ -1029,6 +1029,55 @@ pub fn recycle(files: &[String], ui: HWND) {
         let _ = SHFileOperationW(&mut o);
         CoUninitialize();
         bin_async(HWND(ui as _));
+    });
+}
+
+/// 系统功能对应的入口和快捷键。入口留空表示没有
+fn entry(cmd: &str) -> Option<(&'static str, &'static [VIRTUAL_KEY])> {
+    Some(match cmd {
+        ":desktop" => ("", &[VK_LWIN, VK_D]),
+        ":shot" => ("ms-screenclip:", &[VK_LWIN, VK_SHIFT, VK_S]),
+        // Windows 10 的截图工具不能录屏，用游戏栏
+        ":record" if crate::sys::win10() => ("", &[VK_LWIN, VK_G]),
+        // 新写法 ms-screenclip://capture/video 只认打包应用，我们用只会打开主窗口
+        ":record" => ("ms-screenclip:?type=recording", &[VK_LWIN, VK_SHIFT, VK_R]),
+        ":cast" => ("ms-settings-connectabledevices:devicediscovery", &[VK_LWIN, VK_K]),
+        _ => return None,
+    })
+}
+/// 系统里登记过这种链接。没登记的直接打开会弹出「选择应用」
+fn has_scheme(uri: &str) -> bool {
+    use windows::Win32::System::Registry::*;
+    let Some((s, _)) = uri.split_once(':') else { return false };
+    let mut k = HKEY::default();
+    unsafe {
+        let ok = RegOpenKeyExW(HKEY_CLASSES_ROOT, &HSTRING::from(s), None, KEY_READ, &mut k).is_ok();
+        if ok { let _ = RegCloseKey(k); }
+        ok
+    }
+}
+/// 显示桌面、截图、录屏、投屏：直接找系统打开，不行才模拟快捷键。
+/// 快捷键可能被系统策略关掉、被别的软件占用，前台是管理员窗口时也发不过去
+pub fn system(cmd: &str) {
+    let Some((uri, ks)) = entry(cmd) else { return };
+    let desktop = cmd == ":desktop";
+    unsafe { let _ = AllowSetForegroundWindow(ASFW_ANY); }
+    std::thread::spawn(move || unsafe {
+        // 等面板收起、焦点回到原应用
+        std::thread::sleep(std::time::Duration::from_millis(90));
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let r = if desktop {
+            CoCreateInstance::<_, IShellDispatch4>(&Shell, None, CLSCTX_ALL).and_then(|s| s.ToggleDesktop())
+        } else if has_scheme(uri) {
+            let f = HSTRING::from(uri);
+            let mut i = SHELLEXECUTEINFOW { cbSize: size_of::<SHELLEXECUTEINFOW>() as u32, fMask: SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI, lpFile: PCWSTR(f.as_ptr()), nShow: SW_SHOWNORMAL.0, ..Default::default() };
+            ShellExecuteExW(&mut i)
+        } else { Err(E_NOTIMPL.into()) };
+        CoUninitialize();
+        if let Err(e) = r {
+            if desktop || !uri.is_empty() { crate::config::log(&format!("系统入口打不开，改用快捷键 {uri}: {e}")); }
+            keys(ks);
+        }
     });
 }
 
@@ -1489,6 +1538,42 @@ pub fn snapshot(h: isize) -> Option<(u32, u32, Vec<u8>)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn system_entries() {
+        for c in [":desktop", ":shot", ":record", ":cast"] { assert_eq!(entry(c).unwrap().1[0], VK_LWIN, "{c}"); }
+        assert!(entry(":tasks").is_none());
+        assert!(has_scheme("ms-settings:"));
+        assert!(!has_scheme("deskglaze-no-such-scheme:") && !has_scheme(""));
+    }
+
+    /// 真的切换桌面、打开截图录屏和投屏，会影响当前桌面，只手动运行：cargo test live_system -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn live_system() {
+        let front = || class_of(unsafe { GetForegroundWindow() });
+        let desk = |c: &str| matches!(c, "Progman" | "WorkerW");
+        let until = |ok: &dyn Fn(&str) -> bool| {
+            let t = std::time::Instant::now();
+            while !ok(&front()) && t.elapsed().as_secs() < 8 { std::thread::sleep(std::time::Duration::from_millis(20)); }
+            let (c, ms) = (front(), t.elapsed().as_millis());
+            assert!(ok(&c), "{ms} 毫秒后还是 {c}");
+            std::thread::sleep(std::time::Duration::from_millis(1000));
+            format!("{c} {ms} 毫秒")
+        };
+        if desk(&front()) { system(":desktop"); until(&|c| !desk(c)); }
+        system(":desktop");
+        println!("显示桌面: {}", until(&desk));
+        system(":desktop");
+        println!("切回窗口: {}", until(&|c| !desk(c)));
+        for c in [":shot", ":record", ":cast"] {
+            let a = front();
+            system(c);
+            println!("{c}: {}", until(&|b| b != a && !b.is_empty()));
+            keys(&[VK_ESCAPE]);
+            std::thread::sleep(std::time::Duration::from_millis(1000));
+        }
+    }
 
     #[test]
     fn bin_entry_matches_only_index_files() {

@@ -247,7 +247,37 @@ fn using_scan(cap: &str) -> Option<String> {
     None
 }
 
+/// 媒体会话或名单里的 app 是不是这个程序：打包应用报 AUMID，桌面应用多半报 exe 名
+fn same_app(app: &str, exe: &str, aumid: &str) -> bool {
+    let base = |s: &str| s.rsplit(['\\', '/']).next().unwrap_or("").to_lowercase();
+    !app.is_empty() && (app.eq_ignore_ascii_case(aumid) || base(app) == base(exe))
+}
+/// 不上岛的应用，存成「应用?显示名/应用?显示名」，这两个符号都不会出现在文件名里
+pub fn hush_list(s: &str) -> Vec<(&str, &str)> { s.split('/').filter_map(|x| x.split_once('?')).filter(|x| !x.0.is_empty()).collect() }
+/// 名单里没有就加上，有就去掉
+pub fn hush_flip(s: &str, app: &str, name: &str) -> String {
+    let clean = |s: &str| s.chars().filter(|c| !c.is_control() && !matches!(c, '/' | '?')).collect::<String>();
+    let (app, name) = (clean(app), clean(name));
+    let mut v = hush_list(s);
+    let n = v.len();
+    v.retain(|x| !x.0.eq_ignore_ascii_case(&app));
+    if v.len() == n && !app.is_empty() { v.push((&app, &name)); }
+    v.iter().map(|x| format!("{}?{}", x.0, x.1)).collect::<Vec<_>>().join("/")
+}
+
 impl App {
+    /// 正在播放的内容能不能上岛：视频默认不上，主人还可以单独去掉某个应用
+    pub fn isle_hears(&self) -> bool {
+        let set = |k| self.cfg.val(plugin::ISLE, k).unwrap_or("");
+        media::get(|n| (!n.video || set(plugin::ISLE_VIDEO) == "1") && !hush_list(set(plugin::ISLE_NOPLAY)).iter().any(|x| x.0.eq_ignore_ascii_case(&n.app))).unwrap_or(true)
+    }
+    /// 岛上有正在播放的内容
+    fn isle_plays(&self) -> bool { media::playing() && self.isle_hears() }
+    /// 这个窗口的任务栏进度不上岛：主人去掉的，或者它是正在用的播放器，报的是播放进度。浏览器报的只会是下载
+    fn job_hushed(&self, w: &tasks::Win, player: &str) -> bool {
+        same_app(player, &w.exe, &w.aumid) && !crate::dock::is_browser(&w.exe)
+            || hush_list(self.cfg.val(plugin::ISLE, plugin::ISLE_NOJOB).unwrap_or("")).iter().any(|x| same_app(x.0, &w.exe, &w.aumid))
+    }
     /// 岛的功能和外观只听官方的灵动岛插件：别的插件不能改，也不会把主人关掉的又打开
     fn feat(&self, k: &str) -> bool { self.plugins.isle().is_some_and(|p| p.feats.iter().any(|f| f == k)) }
 
@@ -265,7 +295,7 @@ impl App {
             let Some(i) = self.plugins.list.iter().position(|p| p.id == if music { plugin::ISLE } else { id }) else { continue };
             let p = &self.plugins.list[i];
             if music {
-                if p.place != Place::Island || !p.visible() { continue; }
+                if p.place != Place::Island || !p.visible() || !self.isle_hears() { continue; }
                 if media::playing() { v.push(A::Music(i)); } else { paused = Some(A::Music(i)); }
             } else {
                 match p.on_isle() { Some(plugin::Level::Passive) => low.push(A::Plug(i)), Some(_) => v.push(A::Plug(i)), None => {} }
@@ -296,7 +326,7 @@ impl App {
     /// 只当小圆点的插件
     fn minor(&self, a: A) -> bool { matches!(a, A::Plug(k) if self.plugins.list.get(k).is_none_or(|p| p.on_isle() == Some(plugin::Level::Passive))) }
     /// 只有暂停的音乐、不要紧的插件，没有别的活动：收起时回到平常的样子，它们缩成小圆点
-    fn resting(&self) -> bool { !media::playing() && self.acts().iter().all(|a| matches!(a, A::Music(_) | A::Tools) || self.minor(*a)) }
+    fn resting(&self) -> bool { !self.isle_plays() && self.acts().iter().all(|a| matches!(a, A::Music(_) | A::Tools) || self.minor(*a)) }
     /// 没有活动，又关掉了「平常也显示」：收起时只留一条细线
     fn isle_quiet(&self) -> bool { !self.feat("idle") && self.island.as_ref().is_some_and(|i| i.flash.is_none()) && self.resting() }
     fn isle_line(&self) -> bool { self.isle_quiet() && !self.island.as_ref().is_some_and(|i| i.open) }
@@ -579,14 +609,15 @@ impl App {
     /// 应用在任务栏上报告的进度（下载、复制、安装、转码……）
     pub fn isle_progress(&mut self) {
         let mut v = vec![];
+        let player = media::get(|n| n.app.clone()).unwrap_or_default();
         if self.island.is_some() && self.feat("jobs") {
             let t = tray::TASKS.lock().unwrap();
-            for w in &self.wins { if let Some(k) = t.get(&w.hwnd).filter(|k| k.state != 0) { v.push(Job { win: w.hwnd, name: self.name_of(w), pct: if k.state == 1 { -1.0 } else { (k.progress as f32 / 65534.0).clamp(0.0, 1.0) }, state: k.state }); } }
+            for w in &self.wins { if let Some(k) = t.get(&w.hwnd).filter(|k| k.state != 0 && !self.job_hushed(w, &player)) { v.push(Job { win: w.hwnd, name: self.name_of(w), pct: if k.state == 1 { -1.0 } else { (k.progress as f32 / 65534.0).clamp(0.0, 1.0) }, state: k.state }); } }
         }
         if v == self.isle.jobs { return; }
         let old = std::mem::replace(&mut self.isle.jobs, v);
-        // 走到接近末尾后消失，视为完成
-        if let Some(j) = old.iter().find(|o| o.pct > 0.9 && !self.isle.jobs.iter().any(|n| n.win == o.win)) {
+        // 走到接近末尾后消失，视为完成；刚被去掉的不算
+        if let Some(j) = old.iter().find(|o| o.pct > 0.9 && !self.wins.iter().any(|w| w.hwnd == o.win && self.job_hushed(w, &player)) && !self.isle.jobs.iter().any(|n| n.win == o.win)) {
             let (n, w) = (j.name.clone(), j.win);
             self.island_flash(Flash::Msg(0xE73E, GREEN, n, t!("island.job.done").into(), Some(Act::Activate(w))));
         } else { self.island_update(); }
@@ -652,8 +683,7 @@ impl App {
             Do::Seek => return,
             Do::Mute => return self.run(Act::Mute),
             Do::Quick(k) => {
-                use windows::Win32::UI::Input::KeyboardAndMouse::*;
-                self.run(match k { 0 => Act::Toggle("dnd"), 1 => Act::Mute, 2 => Act::Dark, 3 => Act::Keys(vec![VK_LWIN, VK_SHIFT, VK_S]), 4 => Act::Lock, _ => Act::Monitor });
+                self.run(match k { 0 => Act::Toggle("dnd"), 1 => Act::Mute, 2 => Act::Dark, 3 => Act::Launch(":shot".into(), String::new()), 4 => Act::Lock, _ => Act::Monitor });
                 return self.island_draw();
             }
             Do::Focus(h) => { self.win_show(h); return; }
@@ -715,7 +745,7 @@ impl App {
         let pics: Vec<_> = if matches!(act, A::Shelf) && self.island.as_ref().is_some_and(|i| i.open) { self.isle.shelf.iter().rev().take(12).map(|f| self.icons.get(&format!("{}{f}", crate::app::SHELF), f, 0, 64)).collect() } else { vec![] };
         let els = match act { A::Plug(k) if self.island.as_ref().is_some_and(|i| i.open || i.moving()) => self.isle_els(k).0, _ => vec![] };
         let (g, s, st, plugins, icons) = (&self.g, self.scale, &self.isle, &self.plugins.list, &self.icons);
-        let (notch, blend) = (self.notch(), self.isle_opt("blend"));
+        let (notch, blend, hid) = (self.notch(), self.isle_opt("blend"), self.bar.hidden());
         let Some(i) = &mut self.island else { return };
         if full || i.cur.0 < 1.0 || (!i.visible() && !i.moving()) {
             if i.surf.shown.get() { i.surf.show(false); }
@@ -777,7 +807,8 @@ impl App {
             _ => rgba(0, 0.97),
         };
         // 顶栏有底色时，收起的岛是嵌在顶栏里的同色小胶囊，展开时渐变成深色面板
-        let soft = top && match blend { 1 => false, 2 => true, _ => self.bar.plate } ;
+        // 顶栏收起后没有东西可融，字色又是照顶栏挑的，留着会在深色窗口上看不清
+        let soft = top && !hid && match blend { 1 => false, 2 => true, _ => self.bar.plate } ;
         let dk = if i.flash.is_some() { 1.0 } else { (p / 0.22).min(1.0) };
         g.ink.set(self.bar.ink);
         let (ink, ink2, groove, lit) = (g.fg(), g.fg2(), g.track(), g.lit());
@@ -1311,7 +1342,20 @@ impl App {
             return Some(m);
         }
         let k = self.plugins.list.iter().position(|p| p.on && p.id == plugin::ISLE)?;
+        // 正在看的播放、进度：可以让这个应用以后不上岛
+        let hush = match a {
+            A::Music(_) => media::get(|n| n.app.clone()).filter(|a| !a.is_empty()).map(|app| {
+                let name: String = self.wins.iter().find(|w| same_app(&app, &w.exe, &w.aumid)).map(|w| self.name_of(w)).unwrap_or_else(|| app.split(['!', '_']).next().unwrap_or("").trim_end_matches(".exe").into());
+                (t!("island.hush.play", name), Act::IsleHush(false, app, name))
+            }),
+            A::Job(k) => self.isle.jobs.get(k).and_then(|j| self.wins.iter().find(|w| w.hwnd == j.win).map(|w| {
+                let app = w.exe.rsplit(['\\', '/']).next().unwrap_or("").to_string();
+                (t!("island.hush.job", j.name), Act::IsleHush(true, app, j.name.clone()))
+            })),
+            _ => None,
+        };
         let mut m = vec![popup::mi(t!("island.timer5"), Act::Isle(Do::Timer(300))), popup::mi(t!("island.timer25"), Act::Isle(Do::Timer(1500))), popup::mi(t!("island.watch"), Act::Isle(Do::Watch)), popup::sep()];
+        if let Some((t, act)) = hush { m.extend([popup::mi(&t, act), popup::sep()]); }
         m.extend(self.plugin_menu(k));
         Some(m)
     }
@@ -1430,5 +1474,26 @@ mod tests {
         assert!(s.running() && s.left().unwrap() > 59.0);
         s.timer.as_mut().unwrap().2 = Some(12.0);
         assert!(!s.running() && s.left() == Some(12.0));
+    }
+}
+
+#[cfg(test)]
+mod hush_tests {
+    use super::*;
+    #[test]
+    fn matches_players() {
+        let qq = r"C:\Program Files\QQMusic\QQMusic.exe";
+        assert!(same_app("QQMusic.exe", qq, "") && same_app("qqmusic.EXE", qq, "x"));
+        assert!(same_app("Chrome", r"C:\a\chrome.exe", "Chrome"));
+        assert!(!same_app("", "", "") && !same_app("Music.exe", qq, ""));
+    }
+    #[test]
+    fn flips_the_list() {
+        let a = hush_flip("", "Chrome", "谷歌/浏览器?");
+        assert_eq!(hush_list(&a), [("Chrome", "谷歌浏览器")]);
+        let b = hush_flip(&a, "mpv.exe", "mpv");
+        assert_eq!(hush_list(&b).len(), 2);
+        assert_eq!(hush_flip(&b, "chrome", ""), "mpv.exe?mpv");
+        assert_eq!((hush_flip(&a, "Chrome", "x"), hush_flip("", "", "x")), (String::new(), String::new()));
     }
 }

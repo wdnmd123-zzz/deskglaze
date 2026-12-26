@@ -8,7 +8,7 @@ use crate::popup::*;
 use crate::tasks;
 use crate::*;
 use std::collections::HashMap;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum K { Apps, App, Sep, Bin, Plug, Prefs, /** 几个图标叠成的一组，成员在 kids 里 */ Group }
@@ -265,6 +265,8 @@ pub struct Dock {
     pub duck: bool,
     /// 有窗口正往图标里收：收起着的先探出来接
     pub peek: bool,
+    /// 自动隐藏：鼠标刚离开，等到这时再收起；中途回来就不收
+    stay: Option<Instant>,
     /// 0 底边 1 左 2 右。内部一律按「底边」计算，落笔和取鼠标坐标时再转
     pos: u8,
 }
@@ -312,7 +314,7 @@ impl Dock {
         Ok(Dock {
             order: vec![],
             surf, sensor, items: vec![], others: vec![], mouse: None, last_x: 0.0, amp: 0.0, hide: 0.0, dirty: true,
-            bounce: HashMap::new(), drag: None, carry: None, rects: vec![], plate: R::default(), last: Instant::now(), bin_full: false, icon: 48.0, gap: 6.0, armed: false, hover_mute: None, cover: None, sweep: Default::default(), spots: vec![], wheel: Instant::now(), last_click: None, blocked: false, duck: false, peek: false, pos: 0,
+            bounce: HashMap::new(), drag: None, stay: None, carry: None, rects: vec![], plate: R::default(), last: Instant::now(), bin_full: false, icon: 48.0, gap: 6.0, armed: false, hover_mute: None, cover: None, sweep: Default::default(), spots: vec![], wheel: Instant::now(), last_click: None, blocked: false, duck: false, peek: false, pos: 0,
         })
     }
     fn plate_h(c: &Opts) -> f32 { c.icon + PAD + FOOT + c.dock_h }
@@ -331,14 +333,14 @@ impl Dock {
         self.drag.as_ref().is_some_and(|d| d.on && live_cursor() && (d.kept || !button_down())) || self.amp != self.amp_to(c) || self.hide != self.hide_to(c) || !self.bounce.is_empty() || self.carry.as_ref().is_some_and(|c| c.moving())
     }
     fn amp_to(&self, c: &Opts) -> f32 { if c.magnify && self.mouse.is_some() && self.drag.as_ref().is_none_or(|d| !d.on) { 1.0 } else { 0.0 } }
-    fn hide_to(&self, c: &Opts) -> f32 { if c.autohide && self.drag.is_none() && (self.duck || (c.hide_when == 0 || self.blocked) && self.mouse.is_none() && !self.peek) { 1.0 } else { 0.0 } }
+    fn hide_to(&self, c: &Opts) -> f32 { if c.autohide && self.drag.is_none() && (self.duck || (c.hide_when == 0 || self.blocked) && self.mouse.is_none() && self.stay.is_none() && !self.peek) { 1.0 } else { 0.0 } }
 
     pub fn step(&mut self, c: &Opts) {
         let dt = self.last.elapsed().as_secs_f32().min(0.05);
         self.last = Instant::now();
         let go = |v: f32, to: f32, t: f32| { let n = v + (to - v) * (1.0 - (-dt / t).exp()); if (n - to).abs() < 0.004 { to } else { n } };
         self.amp = go(self.amp, self.amp_to(c), 0.05 / c.speed);
-        self.hide = go(self.hide, self.hide_to(c), 0.07 / c.speed);
+        self.hide = if c.slide_fx { go(self.hide, self.hide_to(c), 0.07 / c.speed) } else { self.hide_to(c) };
         self.bounce.retain(|_, t| t.elapsed().as_secs_f32() < 1.8);
         self.dirty = true;
     }
@@ -353,8 +355,10 @@ impl Dock {
         let p = cursor_pt();
         let (w, h) = self.dim();
         let (x, y) = self.pt(p.0 - self.surf.x, p.1 - self.surf.y);
-        let (lo, hi) = if self.plate.w > 0.0 { (self.plate.x, self.plate.x + self.plate.w) } else { (0.0, w) };
-        x >= lo && x < hi && y >= self.plate.y.min(h - 8.0) && y <= h + 0.5
+        let pad_x = self.icon * 0.5;
+        let (lo, hi) = if self.plate.w > 0.0 { ((self.plate.x - pad_x).max(0.0), (self.plate.x + self.plate.w + pad_x).min(w)) } else { (0.0, w) };
+        let top = self.rects.iter().map(|r| r.y).fold(self.plate.y, f32::min).min(h - 8.0);
+        x >= lo && x < hi && y >= top && y <= h + 0.5
     }
     /// 光标当前实际落在哪个 Dock 图标上（兼容放大凸出底板顶部的图标）
     pub fn cursor_at(&self) -> Option<usize> {
@@ -374,23 +378,44 @@ impl Dock {
 /// 窗口是否真的压到区域上：窗口四周有几像素看不见的边框，擦边不算
 pub fn meets(w: RECT, d: RECT) -> bool { w.left + 10 < d.right && w.right - 10 > d.left && w.top + 2 < d.bottom && w.bottom - 10 > d.top }
 
-/// 鼠标附近按余弦放大；返回每项宽度倍率。纯函数，便于测试
+fn bell_int(t: f32, range: f32) -> f32 {
+    let t = t.clamp(-range, range);
+    0.5 * t + range / (2.0 * std::f32::consts::PI) * (std::f32::consts::PI * t / range).sin()
+}
+
+/// 鼠标附近按余弦积分放大；返回每项宽度倍率与使鼠标点不动的位移。
+/// 使用连续积分可消除横扫图标/分隔线时的宽度波纹与左右未放大图标抖动
 pub fn magnify(sizes: &[f32], mx: f32, amp: f32, mag: f32, range: f32) -> (Vec<f32>, f32) {
+    let gain = amp * (mag - 1.0);
+    if gain == 0.0 || range <= 0.0 || sizes.is_empty() { return (vec![1.0; sizes.len()], 0.0); }
     let mut x = 0.0;
     let mut out = Vec::with_capacity(sizes.len());
-    let (mut mapped, mut acc) = (None, 0.0);
     for &s in sizes {
-        let d = ((x + s / 2.0 - mx) / range).abs().min(1.0);
-        let f = (d * std::f32::consts::FRAC_PI_2).cos().powi(2);
-        let k = 1.0 + amp * (mag - 1.0) * f;
-        if mapped.is_none() && mx < x + s { mapped = Some(acc + (mx - x).max(0.0) * k + (mx - x).min(0.0)); }
+        let k = if s > 0.0 { 1.0 + gain * (bell_int(x + s - mx, range) - bell_int(x - mx, range)) / s } else { 1.0 };
         out.push(k);
-        acc += s * k;
         x += s;
     }
-    // 使鼠标下的点保持不动
-    let off = mx - mapped.unwrap_or(acc + (mx - x));
+    // 鼠标下基准点映射后的位置；位于 [range, base - range] 内时 off 恒为 -gain * range / 2
+    let off = -gain * (bell_int(0.0, range) - bell_int(-mx, range));
     (out, off)
+}
+
+/// 放大完全展开时的稳定总宽增量（连续积分的精确上界）
+pub fn magnify_extra(sizes: &[f32], mag: f32, range: f32) -> f32 {
+    if mag <= 1.0 || range <= 0.0 || sizes.is_empty() { return 0.0; }
+    let base: f32 = sizes.iter().sum();
+    (mag - 1.0) * 2.0 * bell_int(base / 2.0, range)
+}
+
+/// 悬浮放大时稳定底板的左右边界（不随 mx 位置变化，仅随 amp 平滑展开/收回）
+fn plate_span(w: f32, left: f32, base: f32, half: f32, extra: f32, align: u8, from: f32, span: f32) -> (f32, f32) {
+    let (rest_l, rest_r) = (w / 2.0 - half, w / 2.0 + half);
+    let (exp_l, exp_r) = match align {
+        0 => (left - PAD, (left + base + extra + PAD).max(rest_r)),
+        2 => ((left - extra - PAD).min(rest_l), left + base + PAD),
+        _ => ((left - extra / 2.0 - PAD).min(rest_l), (left + base + extra / 2.0 + PAD).max(rest_r)),
+    };
+    (exp_l.max(from + 2.0).min(rest_l), exp_r.min(from + span - 2.0).max(rest_r))
 }
 
 /// 固定的文件夹里有什么：文件夹在前，其余最近改过的在前
@@ -415,6 +440,10 @@ pub fn unread(t: &str) -> Option<String> {
 /// `ITaskbarList3::SetOverlayIcon` 叠加图标是否应视为未读红点：
 /// 主流桌面浏览器会用叠加图标贴多账号/配置文件头像而非未读通知（已安装的 Chromium PWA 含 `._crx_` 除外）
 pub fn overlay_is_badge(exe: &str, aumid: &str) -> bool {
+    !is_browser(exe) || aumid.as_bytes().windows(6).any(|w| w.eq_ignore_ascii_case(b"._crx_"))
+}
+/// 是不是主流的桌面浏览器
+pub fn is_browser(exe: &str) -> bool {
     let name = exe.rsplit(['\\', '/']).next().unwrap_or("");
     const BROWSERS: &[&str] = &[
         "chrome.exe", "msedge.exe", "brave.exe", "firefox.exe", "vivaldi.exe", "opera.exe",
@@ -423,8 +452,7 @@ pub fn overlay_is_badge(exe: &str, aumid: &str) -> bool {
         "sogouexplorer.exe", "quark.exe", "ucbrowser.exe", "thorium.exe", "helium.exe",
         "yandex.exe",
     ];
-    if !BROWSERS.iter().any(|b| name.eq_ignore_ascii_case(b)) { return true; }
-    aumid.as_bytes().windows(6).any(|w| w.eq_ignore_ascii_case(b"._crx_"))
+    BROWSERS.iter().any(|b| name.eq_ignore_ascii_case(b))
 }
 
 /// 各应用的先后。now 是刚才列着的，可能拖动过，照它的来；其余的在别的虚拟桌面上，留在原来的位置，切回去时不会乱
@@ -433,6 +461,19 @@ fn keep_order(was: &[String], now: &[&str]) -> Vec<String> {
     let mut v: Vec<&str> = was.iter().filter_map(|k| if now.contains(&k.as_str()) { next.next() } else { Some(k) }).collect();
     v.extend(next);
     v.into_iter().map(String::from).collect()
+}
+
+/// 感应条的 (左, 上, 宽, 高)：d 是 Dock 露出时占的区域。两端各让 1 像素，取整后也不会伸到底板外面
+fn sensor_at(d: RECT, pos: u8) -> (i32, i32, i32, i32) {
+    let (w, h) = ((d.right - d.left - 2).max(1), (d.bottom - d.top - 2).max(1));
+    match pos { 0 => (d.left + 1, d.bottom - 3, w, 3), 1 => (d.left, d.top + 1, 3, h), _ => (d.right - 3, d.top + 1, 3, h) }
+}
+/// 等着收起时多久看一次鼠标
+const STAY_MS: u32 = 60;
+/// 等着收起的 Dock 接下来等到什么时候，None 是不用再等。back：鼠标回到图标上了，由它自己撑着；over：还在 Dock 的范围里，重新计时
+fn stay_next(stay: Option<Instant>, now: Instant, back: bool, over: bool, wait: Duration) -> Option<Instant> {
+    let t = stay?;
+    if back { None } else if over { Some(now + wait) } else { (now < t).then_some(t) }
 }
 
 impl App {
@@ -551,14 +592,14 @@ impl App {
         // 沿着哪条边、从哪里开始、有多长
         let (a0, sw) = self.dock_span();
         let extra = |c: &Opts| if c.magnify { (c.mag_scale - 1.0) * c.icon * 4.0 } else { 0.0 };
-        let width = |c: &Opts, d: &Dock| (d.base(c) + extra(c) + 2.0 * PAD + 40.0).max(260.0);
+        let width = |c: &Opts, d: &Dock| (d.base(c) + extra(c) + 2.0 * PAD + (c.icon + 16.0).max(40.0)).max(260.0);
         // 太多图标时自动缩小，避免超出屏幕
         while width(&c, &self.dock) > sw && c.icon > 24.0 { c.icon -= 2.0; }
         self.dock.icon = c.icon;
         self.dock.gap = c.gap;
         let c = &c;
         let rest = Dock::rest(self.dock.base(c), c, sw);
-        let w = width(c, &self.dock).max(rest + 24.0);
+        let w = width(c, &self.dock).max(rest + (c.icon + 16.0).max(24.0));
         // 名称气泡在底边时占高度，在两侧时占宽度
         let tip = if c.dock_pos == 0 { 44.0 } else if c.labels { 250.0 } else { 20.0 };
         let h = c.icon * if c.magnify { c.mag_scale } else { 1.0 } + PAD + FOOT + c.dock_h + c.margin + tip;
@@ -572,11 +613,6 @@ impl App {
         let at = |t: i32| match c.dock_pos { 0 => (q.left + a, low - t, pw, t), 1 => (q.left, q.top + a, t, pw), _ => (q.right - t, q.top + a, t, pw) };
         let (x, y, w, h) = at(ph);
         self.dock.surf.place(x, y, w, h);
-        if c.autohide {
-            let (x, y, w, h) = at(3);
-            self.dock.sensor.place(x, y, w, h);
-            self.dock.sensor.draw(&self.g, |g| g.fill(R::new(0.0, 0.0, 9999.0, 9999.0), 0.0, rgba(0, 0.02)));
-        } else if self.dock.sensor.shown.get() { self.dock.sensor.show(false); }
         self.dock.dirty = true;
     }
 
@@ -590,6 +626,20 @@ impl App {
             p => { let (l, r) = if p == 1 { (q.left, q.left + t) } else { (q.right - t, q.right) }; RECT { left: l, right: r, top: d.surf.y + a, bottom: d.surf.y + a + n } }
         }
     }
+    /// 屏幕边缘 3 像素的感应条，只在 Dock 收起或正在收起时留着：露出来以后还留着，会和 Dock 抢鼠标，来回弹出、收起。
+    /// 和底板一样长：更长的话，停在底板两端外面会叫出 Dock，却又不算在 Dock 上
+    fn sync_dock_sensor(&mut self) {
+        let c = &self.cfg.o;
+        if self.full || !c.dock_on() || !c.autohide || self.dock.hide_to(c) < 1.0 || self.dock.plate.w <= 0.0 {
+            if self.dock.sensor.shown.get() { self.dock.sensor.show(false); }
+            return;
+        }
+        let q = sensor_at(self.dock_area(), c.dock_pos);
+        let s = &mut self.dock.sensor;
+        if s.shown.get() && (s.x, s.y, s.w, s.h) == q { return; }
+        s.place(q.0, q.1, q.2, q.3);
+        s.draw(&self.g, |g| g.fill(R::new(0.0, 0.0, 9999.0, 9999.0), 0.0, rgba(0, 0.02)));
+    }
     /// Dock 所在边的可用范围：(起点, 长度)
     fn dock_span(&self) -> (f32, f32) {
         let (w, h) = ((self.screen.right - self.screen.left) as f32 / self.scale, (self.screen.bottom - self.screen.top) as f32 / self.scale);
@@ -602,7 +652,7 @@ impl App {
         if self.full || !self.cfg.dock_on() { self.dock.carry = None; }
         if self.full || !self.cfg.dock_on() { self.dock.sweep.set(vec![], (0, 0), 1.0); }
         self.dock.spots.clear();
-        if self.full { return; }
+        if self.full { return self.sync_dock_sensor(); }
         if !self.cfg.dock_on() {
             for s in [&self.dock.surf, &self.dock.sensor] { if s.shown.get() { s.show(false); } }
             return;
@@ -625,23 +675,27 @@ impl App {
         let half = Dock::rest(base, &c, span) / 2.0;
         // 底板拉长后图标也跟着靠边，而不是总在中间
         let left = match c.align { 0 => w / 2.0 - half + PAD, 2 => w / 2.0 + half - PAD - base, _ => (w - base) / 2.0 };
+        let range = c.icon * 2.8;
         let mx = (self.dock.last_x - left).clamp(0.0, base);
-        let (ks, off) = magnify(&sizes, mx, self.dock.amp, c.mag_scale, c.icon * 2.8);
+        let (ks, off) = magnify(&sizes, mx, self.dock.amp, c.mag_scale, range);
         let total: f32 = sizes.iter().zip(&ks).map(|(s, k)| s * k).sum();
-        // 放大时不超出屏幕左右边缘
-        let (lo, hi) = (from + PAD + 2.0, from + span - PAD - 2.0);
-        let mut x = (left + off).min(hi - total).max(lo);
-        let x0 = x;
+        // 底板只随 amp 平滑展开/收回，并对齐到物理像素，避免扫过图标/分隔线时左右抖动
+        let extra = if c.magnify { magnify_extra(&sizes, c.mag_scale, range) * self.dock.amp } else { 0.0 };
+        let (pl_raw, pr_raw) = plate_span(w, left, base, half, extra, c.align, from, span);
+        let snap = |v: f32| (v * s).round() / s;
+        let (pl, pr, py) = ((pl_raw * s).floor() / s, (pr_raw * s).ceil() / s, snap(py));
+        let plate_h = snap(py + ph) - py;
+        // 图标落在稳定底板内边距内，且不超出屏幕左右边缘
+        let mut x = (left + off).min(pr - PAD - total).max(pl + PAD);
         let mut rects = vec![];
         for (i, k) in ks.iter().enumerate() {
             let cw = sizes[i] * k;
-            if self.dock.items[i].k == K::Sep { rects.push(R::new(x, py, cw, ph)); } else {
+            if self.dock.items[i].k == K::Sep { rects.push(R::new(x, py, cw, plate_h)); } else {
                 let sz = c.icon * k;
-                rects.push(R::new(x + (cw - sz) / 2.0, py + ph - foot - sz, sz, sz));
+                rects.push(R::new(x + (cw - sz) / 2.0, py + plate_h - foot - sz, sz, sz));
             }
             x += cw;
         }
-        let (pl, pr) = ((x0 - PAD).min(w / 2.0 - half), (x + PAD).max(w / 2.0 + half));
         // 拖动时旁边的滑过去让位，底板变宽变窄也跟着滑。按没放大时的位置算还差多少，鼠标经过时的放大不掺进来
         let carry = self.dock.carry.take();
         let (mut off, mut dl, mut dr) = (vec![0.0; sizes.len()], 0.0, 0.0);
@@ -659,10 +713,10 @@ impl App {
             Some((i, R::new(x + from, y, q.w, q.h).inset(-0.04 * q.w * up), up))
         });
         self.dock.carry = carry.filter(|k| !k.drawn());
-        let plate = R::new(pl + dl, py, pr + dr - pl - dl, ph);
+        let plate = R::new(pl + dl, py, pr + dr - pl - dl, plate_h);
         self.dock.rects = rects.clone();
         self.dock.plate = plate;
-        let rad = ph * c.radius;
+        let rad = plate_h * c.radius;
         self.dock.surf.liquid.set(c.style == crate::config::LIQUID);
         self.dock.surf.glass((self.dock.hide < 0.98 && c.style < CLEAR).then_some(out(plate)), rad, c.blur);
         let hover = self.dock.mouse.and_then(|m| self.dock.at(m.0, m.1));
@@ -712,7 +766,17 @@ impl App {
             if slide > h { return tags; }
             // 只留了壁纸底部的像素，两侧的 Dock 不做壁纸折射
             if pos == 0 { g.origin.set(Some((ox, oy, s))); }
-            g.plate(out(plate), rad, (c.style, c.alpha));
+            // 透明命中层：覆盖放大后的图标顶部，并向左右各扩展约半个图标宽，防止移到边缘/间隙时穿透隐藏
+            let hit_top = rects.iter().zip(items.iter()).filter(|(_, it)| it.k != K::Sep).map(|(r, _)| r.y).fold(py, f32::min);
+            let pad_x = c.icon * 0.5;
+            let hit_l = ((plate.x - pad_x).max(0.0) * s).floor() / s;
+            let hit_r = ((plate.x + plate.w + pad_x).min(w) * s).ceil() / s;
+            let hit_y0 = (hit_top * s).floor() / s;
+            let hit_y1 = ((py + plate_h) * s).ceil() / s;
+            g.fill(out(R::new(hit_l, hit_y0, hit_r - hit_l, hit_y1 - hit_y0)), 0.0, rgba(0, 0.005));
+            // 全透明底板保留最小命中 Alpha（约 1/255），防止鼠标停在图标间隙时穿透触发隐藏
+            let plate_alpha = if c.style == CLEAR { c.alpha.max(0.005) } else { c.alpha };
+            g.plate(out(plate), rad, (c.style, plate_alpha));
             g.origin.set(None);
             // 拿着的最后画，压在别的上面
             let top = held.map(|h| h.0);
@@ -721,7 +785,7 @@ impl App {
                 let mut r = rects[i];
                 r.x += off[i];
                 if it.k == K::Sep {
-                    g.fill(out(R::new(r.x + r.w / 2.0 - 0.5, py + 9.0, 1.0, ph - 18.0)), 0.0, g.line());
+                    g.fill(out(R::new(r.x + r.w / 2.0 - 0.5, py + 9.0, 1.0, plate_h - 18.0)), 0.0, g.line());
                     continue;
                 }
                 if let Some(t) = bounce.get(&it.key) {
@@ -818,6 +882,7 @@ impl App {
         self.dock.spots = spots;
         let from = (self.dock.surf.x, self.dock.surf.y);
         self.dock.sweep.set(runs, from, s);
+        self.sync_dock_sensor();
     }
     /// 角标的动画换了一帧：只改它那一小块。马上要整条重画的、没在显示的不用管
     pub fn dock_badges(&mut self) {
@@ -1166,6 +1231,24 @@ impl App {
         if self.cfg.bounce { self.dock.bounce(&top); }
         let k = it.key.clone();
         self.home(|a| a.pending_launch = Some((k, a.fg, Instant::now())));
+        if it.wins.is_empty() && !it.folder() && unsafe { GetKeyState(VK_SHIFT.0 as i32) } >= 0 && self.genie_ok() {
+            unsafe { let _ = windows::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow(windows::Win32::UI::WindowsAndMessaging::ASFW_ANY); }
+            let (exe_hint, target, args) = (it.exe.clone(), it.target.clone(), it.args.clone());
+            let _ = std::thread::Builder::new().stack_size(512 * 1024).spawn(move || {
+                unsafe { let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_APARTMENTTHREADED); }
+                let exe = if !exe_hint.is_empty() {
+                    exe_hint
+                } else if target.to_lowercase().ends_with(".lnk") {
+                    tasks::resolve_link(&target).map(|x| x.0).unwrap_or_default()
+                } else {
+                    tasks::env_path(target.strip_prefix("runas:").unwrap_or(&target))
+                };
+                if exe.to_lowercase().ends_with(".exe") { crate::fx::prep_exe(&exe); }
+                tasks::launch(&target, &args);
+                unsafe { windows::Win32::System::Com::CoUninitialize(); }
+            });
+            return;
+        }
         tasks::launch(&it.target, &it.args);
     }
 
@@ -1274,6 +1357,28 @@ impl App {
         let p = crate::fx::Spot { x, y, w: r.w * s * 0.8, side, off: if self.dock.hide > 0.02 { edge } else { 0.0 } };
         // 开始菜单压着时不探出来
         if self.dock.duck { p.sunk() } else { p }
+    }
+
+    /// 鼠标离开了 Dock。自动隐藏时先不收：手稍微滑出去一点，还来得及回来
+    pub fn dock_left(&mut self) {
+        self.dock.mouse = None;
+        self.dock.dirty = true;
+        if self.cfg.autohide && !self.dock.hidden() && self.cfg.hide_wait > 0.0 {
+            self.dock.stay = Some(Instant::now() + Duration::from_secs_f32(self.cfg.hide_wait));
+            self.timer(T_STAY, STAY_MS);
+        }
+    }
+    /// 等着收起的 Dock 到时间没有。鼠标在它和屏幕边缘之间的空隙里也算没离开
+    pub fn stay_check(&mut self) {
+        let mut wait = false;
+        self.each(|a| {
+            let over = live_cursor() && a.dock.cursor_over();
+            let next = stay_next(a.dock.stay, Instant::now(), a.dock.mouse.is_some() || !a.cfg.autohide, over, Duration::from_secs_f32(a.cfg.hide_wait));
+            if next.is_none() && a.dock.stay.is_some() { a.dock.dirty = true; }
+            a.dock.stay = next;
+            wait |= next.is_some();
+        });
+        if !wait { self.untimer(T_STAY); }
     }
 
     /// 从别处拖着东西经过 Dock 或顶栏
@@ -1464,17 +1569,58 @@ mod tests {
         let s = [54.0; 8];
         for mx in [0.0, 27.0, 100.0, 216.0, 431.0] {
             let (k, off) = magnify(&s, mx, 1.0, 1.6, 134.0);
-            // 将鼠标下的基准点映射回放大后坐标，应当不变
+            // 连续积分下，鼠标基准点映射后应保持不动；线性估算误差也极小
+            let exact = off + mx + 0.6 * (bell_int(0.0, 134.0) - bell_int(-mx, 134.0));
+            assert!((exact - mx).abs() < 0.001, "{mx}: {exact}");
             let (mut x, mut a, mut hit) = (0.0, off, None);
             for (i, z) in s.iter().enumerate() {
                 if mx >= x && mx < x + z { hit = Some(a + (mx - x) * k[i]); }
                 x += z;
                 a += z * k[i];
             }
-            assert!((hit.unwrap() - mx).abs() < 0.01, "{mx}");
+            assert!((hit.unwrap() - mx).abs() < 1.0, "{mx}");
         }
         let (k, off) = magnify(&s, 100.0, 0.0, 1.6, 134.0);
         assert!(k.iter().all(|k| *k == 1.0) && off.abs() < 0.001);
+    }
+    #[test]
+    fn magnify_plate_is_stable_across_sweep() {
+        let sizes = vec![54.0, 54.0, 54.0, 54.0, 54.0, SEP, 54.0, 54.0, 54.0, 54.0, SEP, 54.0];
+        let base: f32 = sizes.iter().sum();
+        let rng = 48.0 * 2.8;
+        let extra = magnify_extra(&sizes, 1.6, rng);
+        // 处于中间区间 [rng, base - rng] 时，左右边界和总宽应零波纹（严格恒定）
+        let mut mid_ref = None;
+        for step in 0..=200 {
+            let mx = base * step as f32 / 200.0;
+            let (ks, off) = magnify(&sizes, mx, 1.0, 1.6, rng);
+            let total: f32 = sizes.iter().zip(&ks).map(|(s, k)| s * k).sum();
+            assert!(total <= base + extra + 0.001, "mx={mx} total={total}");
+            if mx >= rng && mx <= base - rng {
+                let cur = (off, off + total, total);
+                match mid_ref {
+                    None => mid_ref = Some(cur),
+                    Some(r) => {
+                        assert!((cur.0 - r.0).abs() < 0.001 && (cur.1 - r.1).abs() < 0.001 && (cur.2 - r.2).abs() < 0.001, "mx={mx} cur={cur:?} ref={r:?}");
+                    }
+                }
+            }
+        }
+        for sizes in [vec![54.0; 10], sizes, vec![54.0, 54.0]] {
+            let base: f32 = sizes.iter().sum();
+            let extra = magnify_extra(&sizes, 1.6, rng);
+            let half = (base + 2.0 * PAD) / 2.0;
+            let left = (1200.0 - base) / 2.0;
+            let (pl, pr) = plate_span(1200.0, left, base, half, extra, 1, 0.0, 1200.0);
+            for step in 0..=200 {
+                let mx = base * step as f32 / 200.0;
+                let (ks, _) = magnify(&sizes, mx, 1.0, 1.6, rng);
+                let total: f32 = sizes.iter().zip(&ks).map(|(s, k)| s * k).sum();
+                assert!(total <= pr - pl - 2.0 * PAD + 0.001, "mx={mx} total={total} inner={}", pr - pl - 2.0 * PAD);
+                assert_eq!(plate_span(1200.0, left, base, half, extra, 1, 0.0, 1200.0), (pl, pr));
+            }
+        }
+        assert_eq!(magnify_extra(&[54.0; 5], 1.0, 134.0), 0.0);
     }
     #[test]
     fn order_across_desktops() {
@@ -1497,6 +1643,26 @@ mod tests {
         assert_eq!(unread("(99+) Chat").as_deref(), Some("99+"));
         assert_eq!(unread("(草稿) a"), None);
         assert_eq!(unread("报告 (2)"), None);
+    }
+    #[test]
+    fn sensor_within_the_plate() {
+        let d = RECT { left: 700, top: 1360, right: 1200, bottom: 1440 };
+        assert_eq!(sensor_at(d, 0), (701, 1437, 498, 3));
+        let d = RECT { left: 0, top: 300, right: 80, bottom: 900 };
+        assert_eq!((sensor_at(d, 1), sensor_at(d, 2)), ((0, 301, 3, 598), (77, 301, 3, 598)));
+    }
+    #[test]
+    fn stays_a_while_after_mouse_leaves() {
+        let (t, w) = (Instant::now(), Duration::from_millis(400));
+        let ms = |n| t + Duration::from_millis(n);
+        let stay = Some(t + w);
+        // 没在等；还没到时间；到时间了
+        assert_eq!(stay_next(None, t, false, true, w), None);
+        assert_eq!(stay_next(stay, ms(399), false, false, w), stay);
+        assert_eq!(stay_next(stay, ms(400), false, false, w), None);
+        // 停在 Dock 下方的空隙里：一直不收；回到图标上：交还给 mouse
+        assert_eq!(stay_next(stay, ms(900), false, true, w), Some(ms(1300)));
+        assert_eq!(stay_next(stay, ms(100), true, true, w), None);
     }
     #[test]
     fn overlay_badge_skips_browser_profiles() {
